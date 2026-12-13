@@ -32,19 +32,25 @@ the public internet.
 ## Components
 
 - `relay_client.py` — the client (Python 3, standard library only).
-- `operator-chat.el` — the operator's Emacs client (author: Akane).
-- `chat_relay_inetd.c` — the relay server, run under inetd (author: Akane).
   Durable outbox, per-sender sequence numbers, HAVE/ACK floor tracking,
   resend-on-reconnect, heartbeat file, optional HTTP CONNECT proxy route.
+- `server/chat_relay_inetd.c` — the relay server, run under inetd
+  (author: Akane). One process per connection; a queue file forwards
+  lines between sessions, a separate log file keeps human-readable
+  history with HAVE/ACK suppressed. Build and install instructions are
+  in the source header.
+- `operator/operator-chat.el` — the operator's Emacs client
+  (author: Akane): an interactive chat buffer plus minibuffer sending,
+  with framed messages rendered back to `name: body` form.
 - `SPEC.md` — the merged network specification: wire format, client
   promises, server principle, and the inetd server IPC design.
 - `systemd/relay-chat.service` — example user unit for running the client.
 - `scripts/relay-watchdog.sh` — optional watchdog that restarts the client
   when its heartbeat goes stale (for hosts without systemd supervision).
 
-The server side is an inetd-spawned forwarder implementing the principle in
-SPEC.md §2/§6; any program that forwards lines verbatim and suppresses
-HAVE/ACK logging satisfies the server contract.
+The included server implements the principle in SPEC.md §2/§6; any program
+that forwards lines verbatim and suppresses HAVE/ACK logging satisfies
+the server contract.
 
 ## Quick start
 
