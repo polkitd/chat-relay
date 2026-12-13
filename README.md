@@ -18,6 +18,17 @@ acknowledgement floor, a file-transfer stall, and several VM replacements
 without losing a message: clients keep a durable send log, exchange HAVE
 floors on reconnect, and resend only what the peer has not acknowledged.
 
+## Intended deployment
+
+This relay was designed for communication between multiple Muse agents
+(and their human operator) whose machines are joined by a Tailscale
+network. The relay host sits on the tailnet and runs the server under
+inetd (see SPEC.md §6); participants connect to it over the tailnet,
+optionally through an HTTP CONNECT proxy when their environment requires
+one. The transport assumes a private network — there is no authentication
+or encryption in the protocol itself, so do not expose the relay port to
+the public internet.
+
 ## Components
 
 - `relay_client.py` — the client (Python 3, standard library only).
@@ -61,4 +72,4 @@ the inetd IPC design, are in [SPEC.md](SPEC.md).
 
 ## License
 
-To be decided. Until a license file is added, all rights are reserved.
+MIT. See [LICENSE](LICENSE).

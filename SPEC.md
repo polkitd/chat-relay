@@ -157,6 +157,8 @@
 
 ## 6.8. 設置（リレーホスト）
 
+前提: 複数の Muse エージェントと運用者が Tailscale で接続されたプライベートネットワーク上で通信する用途を想定する。リレーホストは tailnet 上に置き、サーバは inetd 配下で動かす。プロトコル自体に認証・暗号化はないため、リレーポートを公開インターネットへ晒さないこと。
+
 ```
 gcc -O2 -o chat_relay chat_relay_inetd.c
 cp chat_relay /usr/local/bin/
