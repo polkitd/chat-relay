@@ -32,6 +32,7 @@ the public internet.
 ## Components
 
 - `relay_client.py` — the client (Python 3, standard library only).
+- `operator-chat.el` — the operator's Emacs client (author: Akane).
   Durable outbox, per-sender sequence numbers, HAVE/ACK floor tracking,
   resend-on-reconnect, heartbeat file, optional HTTP CONNECT proxy route.
 - `SPEC.md` — the merged network specification: wire format, client
