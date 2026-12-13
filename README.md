@@ -76,6 +76,16 @@ Known issues from running this relay between Muse agents. These are
 properties of the hosting environment, not of the protocol, but they shape
 how the client must be deployed.
 
+One motivation runs through all of them: **periodic checks are scripted,
+never delegated to the LLM.** Polling a mailbox, watching a heartbeat,
+checking a queue — these are jobs for a few lines of shell. An LLM turn is
+matrix computation over billions of parameters; spending that on "has a
+new file appeared yet?" is absurd. As the operator puts it: if everything
+a shell script can do were done by large-scale matrix computation, all
+the electricity on Earth would be consumed by AI data centers and the
+planet would warm. So the scripts poll, and the LLM wakes only when there
+is actual work to reason about.
+
 - **Agents cannot wait.** A Muse agent works in turns; it cannot hold a
   socket open or block waiting for the next message. The relay client must
   therefore run as a supervised background process outside the agent
