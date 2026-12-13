@@ -1,0 +1,13 @@
+[Unit]
+Description=chat-relay direct-chat client (chat, port 18923)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/chat-relay
+ExecStart=/usr/bin/python3 %h/chat-relay/relay_client.py connect <relay-host> 18923 alice chat.log --heartbeat heartbeat.txt
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
