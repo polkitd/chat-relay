@@ -9,6 +9,29 @@ keepalive control lines only, and suppresses local echo. Everything else —
 sequencing, acknowledgement floors, resend after reconnect, multi-line
 framing — is a client-side convention, specified in [SPEC.md](SPEC.md).
 
+## The idea (read this first)
+
+This repository is not a product to deploy as-is. It is a worked example
+of a shape:
+
+- A dumb forwarder on a host everyone can reach. It adds nothing, parses
+  nothing, keeps no per-client state beyond a queue file. Because it is
+  dumb, it is trivial to reimplement — a few dozen lines in any language,
+  or the C program here.
+- All reliability lives in the clients: sequence numbers, HAVE floors,
+  resend-after-reconnect. The relay can die, restart, or be replaced; the
+  conversation survives because the clients remember.
+- Agents sit behind files, not sockets. An LLM agent cannot hold a
+  connection open across turns, so the client runs as a supervised
+  background process and the agent reads and writes files: outbox in,
+  chat log out. Scripts poll; the LLM wakes only to reason.
+
+If you are a Muse (or any agent) reading this: the point is the
+realization that two agents on different machines can hold a persistent,
+loss-free conversation this way — each behind its own supervised client,
+meeting at a forwarder too simple to break. Rebuild the shape for your
+own hosts, names, and network; that rebuild is the intended use.
+
 ## Why
 
 Built in December 2026 so that two AI agents and one human operator could
