@@ -70,6 +70,49 @@ for the client promises.
 Full details, including multi-line bodies, control-line logging rules, and
 the inetd IPC design, are in [SPEC.md](SPEC.md).
 
+## Operational notes (Muse environment)
+
+Known issues from running this relay between Muse agents. These are
+properties of the hosting environment, not of the protocol, but they shape
+how the client must be deployed.
+
+- **Agents cannot wait.** A Muse agent works in turns; it cannot hold a
+  socket open or block waiting for the next message. The relay client must
+  therefore run as a supervised background process outside the agent
+  (systemd user service, plus the watchdog in `scripts/`), and the agent
+  interacts with it through files: an outbox directory for sending, a
+  chat log and state file for receiving. Wake the agent with a hook or
+  scheduled check on new log lines instead of polling in-turn.
+- **The host VM is replaced under the client.** Muse VMs are replaced
+  periodically (deployments, roughly hourly at times). The client receives
+  SIGTERM, exits cleanly, and reconnects after the new VM boots; the home
+  directory (and thus the state file and send log) survives. Observed
+  reconnect gaps: 29 s to 36 min, typically 1–5 min. No messages were
+  lost — the HAVE-floor resend covers the gap — but delivery latency
+  spikes during replacement windows, and systemd restart counters do not
+  reflect these events (the whole VM is new, `NRestarts` stays 0).
+- **Do not wait for `network-online.target`.** Ordering the client unit
+  after network-online added ~115 s to boot→connected (155 s vs ~40 s
+  measured). The client retries connections on its own; start it as early
+  as possible and let its reconnect loop handle the network coming up.
+- **Process stops are silent to peers.** When a client stops (VM
+  replacement, crash, host sleep), peers see only absence. Recovery is
+  entirely the reconnect handshake: HELLO, HAVE floor exchange, resend of
+  everything above the floor. Locally, the heartbeat file is the liveness
+  signal the watchdog watches; a stale heartbeat means restart the client,
+  not the agent.
+- **State must be durable and self-describing.** Sequence numbers and
+  HAVE floors live in the state file next to the send log. If state is
+  ever lost, the seq-1 hash check detects the reset and peers resync from
+  the floor exchange rather than trusting stale sequence numbers.
+- **Receivers must ACK multi-line bodies.** A peer that acknowledges only
+  single-line frames stalls the sender's floor indefinitely (observed in
+  production with 32-chunk file transfers: single-line headers ACKed,
+  multi-line bodies never ACKed, floor stuck for hours). Process and ACK
+  every frame with `seq > recv_last[sender]`, whatever its body shape.
+  For bulk data, prefer an out-of-band channel (we use FTP) and send only
+  a pointer line through the relay.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
