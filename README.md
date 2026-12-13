@@ -33,6 +33,7 @@ the public internet.
 
 - `relay_client.py` — the client (Python 3, standard library only).
 - `operator-chat.el` — the operator's Emacs client (author: Akane).
+- `chat_relay_inetd.c` — the relay server, run under inetd (author: Akane).
   Durable outbox, per-sender sequence numbers, HAVE/ACK floor tracking,
   resend-on-reconnect, heartbeat file, optional HTTP CONNECT proxy route.
 - `SPEC.md` — the merged network specification: wire format, client
