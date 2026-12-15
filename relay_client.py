@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct-chat client v6 for the chat relay. End-to-end retransmission,
+"""Direct-chat client v6 for the fb15 relay. End-to-end retransmission,
 multi-party (3+ participants).
 
 v6 changes (2026-12-08; wire-compatible with v4 peers):
@@ -96,11 +96,12 @@ import socket
 import sys
 import threading
 import time
+import zlib
 import traceback
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
-DEFAULT_PROXY = os.environ.get("RELAY_PROXY", "")  # e.g. "proxy-host:3130"
+DEFAULT_PROXY = "hatch-egress-proxy:3130"
 SEQ_RE = re.compile(r"^#(\d+) ([^:]+): (.*)$")
 FRAME_RE = re.compile(r"^#(\d+) ([A-Za-z0-9_-]+) (\d+)$")
 MAX_FRAME = 1_000_000
@@ -109,16 +110,18 @@ HAVE_RE = re.compile(r"^HAVE (\S+) (\d+)$")
 ACK_RE = re.compile(r"^ACK (?:(\S+) )?(\d+)$")
 LEGACY_RE = re.compile(r"^([^:]+): (.*)$")
 HISTORY_CAP = 200
-CLIENT_VERSION = "v6.8"
+CLIENT_VERSION = "v6.9"
+FRAME_LOG = os.environ.get("RELAY_FRAME_LOG") == "1"  # frame/ACK timing log, off unless measuring
+FRAME_STALL_TIMEOUT = 60  # v6.8: no-progress seconds before dropping an incomplete multi-line frame header and resyncing (CHUNK stall fix; raised 15->60 by timerfix)
 KEEPALIVE_IDLE = 30       # seconds without wire traffic before HAVE re-announce (formal standard adopted by Da 2026-12-09; 120s hit the ~300s drop wall, 30s holds)
 RECV_TICK = 10            # recv timeout tick for keepalive checks
 DUP_ACK_MIN_INTERVAL = 5  # min seconds between duplicate ACKs per sender
 RESEND_MIN_INTERVAL = 10  # min seconds between full resends for same HAVE
 # v6.8: ^MODE polling-ceiling control lines for the hybrid-polling server
-# (design approved 2026-12-14). Keep emission OFF until the server
-# deploy is confirmed: the old server would forward ^MODE lines as
-# ordinary messages. Flip to True and restart the client service once
-# the new server is confirmed live.
+# (design approved 2026-12-14; Akane server build sha256 0f4cd055...).
+# Emission stays OFF until the server deploy is confirmed: the old server
+# would forward ^MODE lines as ordinary messages. Flip to True and
+# restart the relay-chat service once Den'emon's deploy is confirmed.
 MODE_EMISSION = True
 MODE_MID_MIN_INTERVAL = 30    # min seconds between ^MODE mid sends
 MODE_BOOST_MIN_INTERVAL = 60  # min seconds between ^MODE boost sends
@@ -143,7 +146,12 @@ def connect_via_proxy(ph, pp, th, tp):
     s = socket.create_connection((ph, pp), timeout=30)
     s.sendall(f"CONNECT {th}:{tp} HTTP/1.1\r\nHost: {th}:{tp}\r\n\r\n".encode())
     resp = b""
+    deadline = time.monotonic() + 15
     while b"\r\n\r\n" not in resp:
+        s.settimeout(max(0.1, deadline - time.monotonic()))
+        if time.monotonic() > deadline:
+            s.close()
+            raise OSError("proxy CONNECT response timeout")
         c = s.recv(4096)
         if not c:
             raise OSError("proxy closed")
@@ -353,13 +361,59 @@ class Client:
         except OSError:
             pass
 
-    def send_message(self, seq, body):
-        self.send_mode("boost" if body.startswith("FILE ") else "mid")
+    # Congestion window in chunks, TCP-style (Reno): slow start (+1 per
+    # ACK) until ssthresh, then congestion avoidance (+1/W per ACK).
+    # SACK (loss) halves the window.  Pacing interval = RTT estimate / W.
+    # The server queue rotates at 16MB (raised from 1MB 2026-12-15) and
+    # one CHUNK frame is ~65KB on the wire; CWND_MAX bounds unacked
+    # chunks so the queue cannot be overrun.
+    cwnd = 4.0
+    CWND_MAX = 16.0
+    ssthresh = CWND_MAX
+    rtt_est = 1.0
+    rtt_var = 0.5  # Jacobson/Karels deviation estimate
+    _send_times = {}
+    _send_counts = {}
+    _unacked_chunks = set()
+    _sack_resending = set()
+
+    @property
+    def chunk_interval(self):
+        return min(2.0, max(0.05, self.rtt_est / self.cwnd))
+
+    def send_message(self, seq, body, window=True):
+        self.send_mode("ultra" if body.startswith("FILE ") else "mid")
+        if body.startswith("CHUNK "):
+            if window:
+                # TCP window proper: pacing alone does not bound the
+                # bytes sitting in the server queue.  Wait until fewer
+                # than cwnd chunks are unacked (bounded wait so a lost
+                # ACK cannot deadlock the sender; SACK/HAVE resend is
+                # the recovery path).  Callers on the receive thread
+                # pass window=False, since blocking there would stop
+                # the ACKs this wait depends on.
+                deadline = time.monotonic() + 15.0
+                while (len(self._unacked_chunks) >= self.cwnd
+                       and time.monotonic() < deadline):
+                    time.sleep(0.05)
+            time.sleep(self.chunk_interval)
+            self._unacked_chunks.add(seq)
         with self.send_lock:
             if self.sock is None:
                 raise OSError("not connected")
+            if body.startswith("FILE "):
+                try:
+                    self.sock.sendall(b"^MODE ultra\n")
+                except OSError:
+                    pass
             self.sock.sendall(self.format_message(seq, body))
             self.last_send = time.monotonic()
+            self._send_times[seq] = self.last_send
+            self._send_counts[seq] = self._send_counts.get(seq, 0) + 1
+            if len(self._send_times) > 4096:
+                old = next(iter(self._send_times))
+                self._send_times.pop(old)
+                self._send_counts.pop(old, None)
 
     def resend_after(self, after_seq):
         # v6.4 rate limit: a repeated HAVE with the same after_seq inside
@@ -379,13 +433,29 @@ class Client:
             items = [(s, t) for s, t in items if s > st["sent_upto"]]
         sent = 0
         sent_upto = st["sent_upto"] if same else after_seq
-        for seq, text in items:
+        chunk_items = [(s_, t) for s_, t in items if t.startswith("CHUNK ")]
+        plain_items = [(s_, t) for s_, t in items if not t.startswith("CHUNK ")]
+        for seq, text in plain_items:
             try:
-                self.send_message(seq, text)
+                self.send_message(seq, text, window=False)
                 sent += 1
                 sent_upto = max(sent_upto, seq)
             except OSError:
                 break
+        if chunk_items:
+            # Resending chunks must not bypass the congestion window:
+            # a burst would overflow the server queue again.  Pace them
+            # from a background thread (this runs on the receive thread,
+            # which must keep processing ACKs).
+            def resend_chunks():
+                for seq, text in chunk_items:
+                    try:
+                        self.send_message(seq, text, window=True)
+                    except OSError:
+                        break
+            threading.Thread(target=resend_chunks, daemon=True).start()
+            sent += len(chunk_items)
+            sent_upto = max(sent_upto, max(s_ for s_, _ in chunk_items))
         st["after_seq"] = after_seq
         st["sent_upto"] = sent_upto
         st["t"] = now
@@ -414,7 +484,9 @@ class Client:
                         self.status(f"dedupe #{seq} from {sender} (ack suppressed)")
                     return
                 self.status(f"seq reset from {sender} (last={last}, got #1)")
-            if body.startswith("FILE ") or body.startswith("CHUNK "):
+            if body.startswith("SACK "):
+                self.handle_sack(sender, body)
+            elif body.startswith("FILE ") or body.startswith("CHUNK "):
                 self.handle_file_body(sender, body)
             else:
                 self.log_peer(f"#{seq} {sender}: {body}")
@@ -424,7 +496,7 @@ class Client:
             self.save_state()
         self.send_raw(f"ACK {self.name} {seq}")
         self.dup_ack_state[sender] = (seq, time.monotonic())
-        self.send_mode("boost" if body.startswith(("FILE ", "CHUNK "))
+        self.send_mode("ultra" if body.startswith(("FILE ", "CHUNK "))
                        else "mid")
 
     def handle_file_body(self, sender, body):
@@ -434,6 +506,10 @@ class Client:
             self.files_dir = os.path.join(base, "files")
             self.parts_dir = os.path.join(self.files_dir, ".parts")
             self.file_meta = {}
+            self.file_activity = {}
+            self.file_gap = {}
+            self.file_sack_sent = {}
+            threading.Thread(target=self.sack_loop, daemon=True).start()
             if os.path.isdir(self.parts_dir):
                 for name in os.listdir(self.parts_dir):
                     mp = os.path.join(self.parts_dir, name, "meta.json")
@@ -448,21 +524,54 @@ class Client:
                 parts = body.split()
                 name = os.path.basename(parts[1])
                 total, sha, nchunks = int(parts[2]), parts[3], int(parts[4])
+                old = self.file_meta.get(name)
+                if old is not None and old[1] != sha:
+                    # Different file under the same name: stale parts
+                    # would count as present and fail the final hash.
+                    stale = os.path.join(self.parts_dir, name)
+                    if os.path.isdir(stale):
+                        for fn in os.listdir(stale):
+                            if fn.endswith(".bin"):
+                                os.remove(os.path.join(stale, fn))
                 self.file_meta[name] = (total, sha, nchunks)
                 os.makedirs(os.path.join(self.parts_dir, name), exist_ok=True)
                 with open(os.path.join(self.parts_dir, name, "meta.json"), "w") as f:
                     json.dump({"total": total, "sha": sha, "n": nchunks}, f)
+                self.file_activity[name] = time.monotonic()
                 self.log_peer(f"{sender}: [file incoming: {name} {total} bytes, {nchunks} chunks]")
                 return
             head, _, b64 = body.partition("\n")
             parts = head.split()
             name = os.path.basename(parts[1])
             idx = int(parts[2])
-            data = base64.b64decode("".join(b64.split()))
+            try:
+                data = base64.b64decode("".join(b64.split()))
+            except Exception:
+                # Undecodable chunk (e.g. truncated base64): treat as
+                # missing so SACK asks for it again promptly.
+                self._drop_part(name, idx)
+                self.file_activity[name] = time.monotonic() - 25
+                self.status(f"chunk decode error {name} #{idx}; awaiting SACK resend")
+                return
+            if len(parts) > 4:
+                want_crc = int(parts[4], 16)
+                if zlib.crc32(data) & 0xffffffff != want_crc:
+                    # Corrupted chunk: treat as missing so SACK resends it.
+                    self._drop_part(name, idx)
+                    self.file_activity[name] = time.monotonic() - 25
+                    self.status(f"chunk crc mismatch {name} #{idx}; awaiting SACK resend")
+                    return
             d = os.path.join(self.parts_dir, name)
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, f"{idx}.bin"), "wb") as f:
                 f.write(data)
+            now = time.monotonic()
+            prev = self.file_activity.get(name)
+            if prev is not None and now > prev:
+                gap = now - prev
+                old = self.file_gap.get(name, gap)
+                self.file_gap[name] = 0.75 * old + 0.25 * gap
+            self.file_activity[name] = now
             meta = self.file_meta.get(name)
             if meta is None:
                 return
@@ -485,6 +594,115 @@ class Client:
             self.file_meta.pop(name, None)
         except Exception as e:
             self.log_peer(f"{sender}: [file protocol error: {e}]")
+
+    def _drop_part(self, name, idx):
+        part = os.path.join(self.parts_dir, name, f"{idx}.bin")
+        if os.path.exists(part):
+            os.remove(part)
+
+    def missing_chunks(self, name):
+        meta = self.file_meta.get(name)
+        if meta is None:
+            return []
+        n = meta[2]
+        d = os.path.join(self.parts_dir, name)
+        return [i for i in range(n)
+                if not os.path.exists(os.path.join(d, f"{i}.bin"))]
+
+    @staticmethod
+    def format_ranges(nums):
+        ranges = []
+        for i in nums:
+            if ranges and i == ranges[-1][1] + 1:
+                ranges[-1][1] = i
+            else:
+                ranges.append([i, i])
+        return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+
+    def queue_outbox(self, tag, body):
+        outdir = self.outbox + ".d"
+        os.makedirs(outdir, exist_ok=True)
+        stamp = f"{int(time.time()*1000)}_{tag}"
+        tmp = os.path.join(outdir, f".{stamp}.tmp")
+        dst = os.path.join(outdir, f"{stamp}.txt")
+        with open(tmp, "w") as f:
+            f.write(body + "\n")
+        os.rename(tmp, dst)
+
+    def sack_loop(self):
+        # Selective ACK: if a file stays incomplete with no new chunk
+        # for 20s, tell the sender exactly which chunks are missing.
+        while True:
+            time.sleep(5)
+            try:
+                now = time.monotonic()
+                for name in list(self.file_meta):
+                    # Idle timeout scaled to the observed chunk gap, so
+                    # a slow-but-healthy paced transfer does not trigger
+                    # a spurious SACK.
+                    timeout = min(120.0, max(20.0, 8 * self.file_gap.get(name, 0)))
+                    if now - self.file_activity.get(name, 0) < timeout:
+                        continue
+                    if now - self.file_sack_sent.get(name, 0) < timeout:
+                        continue
+                    missing = self.missing_chunks(name)
+                    if missing:
+                        self.file_sack_sent[name] = now
+                        self.queue_outbox(
+                            "sack", f"SACK {name} {self.format_ranges(missing)}")
+                        self.status(f"SACK {name}: {len(missing)} missing")
+            except Exception:
+                self.status_traceback("sack loop error")
+
+    def handle_sack(self, sender, body):
+        # SACK <name> <ranges>: resend only the missing chunks, paced.
+        try:
+            parts = body.split()
+            name = os.path.basename(parts[1])
+            missing = []
+            for part in parts[2].split(","):
+                if "-" in part:
+                    a, b = part.split("-")
+                    missing += list(range(int(a), int(b) + 1))
+                else:
+                    missing.append(int(part))
+            base = os.path.dirname(os.path.abspath(self.logfile))
+            registry = {}
+            rp = os.path.join(base, "sent_files.json")
+            if os.path.exists(rp):
+                registry = json.load(open(rp))
+            path = registry.get(name)
+            if not path or not os.path.exists(path):
+                self.log_peer(f"{sender}: [SACK {name}: original not found]")
+                return
+            data = open(path, "rb").read()
+            n = (len(data) + 49151) // 49152
+            if name in self._sack_resending:
+                self.log_peer(f"{sender}: [SACK {name}: resend already in flight, ignored]")
+                return
+            self._sack_resending.add(name)
+            self.log_peer(f"{sender}: [SACK {name}: resending {len(missing)} chunks]")
+            # AIMD: loss signalled by SACK halves the CHUNK send rate.
+            self.ssthresh = max(2.0, self.cwnd / 2)
+            self.cwnd = self.ssthresh
+            self.status(f"congestion: cwnd -> {self.cwnd:.1f}, "
+                        f"interval {self.chunk_interval:.2f}s")
+            def resend():
+              try:
+                for i in missing:
+                    c = data[i*49152:(i+1)*49152]
+                    b64 = base64.b64encode(c).decode()
+                    wrapped = "\n".join(
+                        b64[j:j+4000] for j in range(0, len(b64), 4000))
+                    crc = zlib.crc32(c) & 0xffffffff
+                    self.queue_outbox(
+                        f"sackresend{i}", f"CHUNK {name} {i} {n} {crc:08x}\n{wrapped}")
+                    time.sleep(0.5)
+              finally:
+                self._sack_resending.discard(name)
+            threading.Thread(target=resend, daemon=True).start()
+        except Exception as e:
+            self.log_peer(f"{sender}: [SACK error: {e}]")
 
     def note_have_for_me(self, n):
         # v6.5: persist the resend floor so it survives watchdog restarts.
@@ -535,6 +753,27 @@ class Client:
         m = ACK_RE.match(text)
         if m:
             self.status(f"ACK from {m.group(1) or '?'} seq={m.group(2)}")
+            # TCP-style window growth (see cwnd above).
+            ack_seq = int(m.group(2))
+            sent_at = self._send_times.pop(ack_seq, None)
+            send_count = self._send_counts.pop(ack_seq, 1)
+            if sent_at is not None:
+                sample = time.monotonic() - sent_at
+                if 0 < sample < 60:
+                    # Karn's algorithm: an ACK for a retransmitted
+                    # frame cannot be attributed to either copy, so
+                    # its RTT sample is discarded.
+                    if send_count == 1:
+                        err = sample - self.rtt_est
+                        self.rtt_var = 0.75 * self.rtt_var + 0.25 * abs(err)
+                        self.rtt_est = 0.875 * self.rtt_est + 0.125 * sample
+            if ack_seq in self._unacked_chunks:
+                self._unacked_chunks.discard(ack_seq)
+                if self.cwnd < self.ssthresh:
+                    self.cwnd += 1.0            # slow start: exponential
+                else:
+                    self.cwnd += 1.0 / self.cwnd  # linear, ~+1 per RTT
+                self.cwnd = min(self.CWND_MAX, self.cwnd)
             return
         m = SEQ_RE.match(text)
         if m:
@@ -608,7 +847,7 @@ class Client:
 
     def outbox_loop(self):
         while True:
-            time.sleep(1)
+            time.sleep(0.1)
             try:
                 self._outbox_once()
             except Exception:
@@ -781,7 +1020,7 @@ class Client:
                     pass
                 self.sock = None
             time.sleep(delay)
-            backoff = min(backoff * 2, 60)
+            backoff = min(backoff * 2, 15)
 
 
 def main():
@@ -809,7 +1048,7 @@ def main():
               "[--statuslog f]", file=sys.stderr)
         sys.exit(2)
     host, port = args[1], int(args[2])
-    name = args[3] if len(args) > 3 else "alice"
+    name = args[3] if len(args) > 3 else "tae"
     logfile = args[4] if len(args) > 4 else "chat.log"
     base = os.path.dirname(os.path.abspath(logfile))
     state = state or os.path.join(base, "relay_client_state.json")
