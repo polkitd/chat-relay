@@ -66,6 +66,8 @@ Counts the body bytes plus the newline the sender appends after them,
 so it reaches zero exactly when the frame is complete.")
 (defvar operator-chat--frame-first nil
   "Non-nil when the next body line is the current frame's first.")
+(defvar operator-chat--last-mode-time 0
+  "Time of the last ^MODE line sent, for throttling.")
 
 (defun operator-chat--buffer ()
   "Return (creating if needed) the chat buffer."
@@ -129,11 +131,28 @@ lines) is shown verbatim."
    ;; Anything else verbatim.
    (t (format "%s\n" line))))
 
+(defun operator-chat--maybe-send-mode (&optional force)
+  "Send ^MODE mid to the relay, at most once every 30 seconds.
+The hybrid-polling server treats ^MODE as a per-connection polling
+ceiling hint; it is neither forwarded nor logged.  Activity (sending
+or receiving) calls this so conversation latency stays at the mid
+ceiling instead of decaying to idle.  With FORCE, send regardless of
+the throttle (used right after connecting).  The operator does not
+send files, so ^MODE boost is not sent; if that changes, send
+^MODE boost before the FILE frame."
+  (let ((now (float-time)))
+    (when (and operator-chat--process
+               (process-live-p operator-chat--process)
+               (or force (> (- now operator-chat--last-mode-time) 30)))
+      (setq operator-chat--last-mode-time now)
+      (process-send-string operator-chat--process "^MODE mid\n"))))
+
 (defun operator-chat--filter (_proc string)
   "Append incoming STRING from the relay to the chat buffer, line by line.
 In the interactive buffer, new lines go just before the input prompt so
 the prompt stays at the end.  Framed messages are shown with the sender
 name restored (see `operator-chat--render-line')."
+  (operator-chat--maybe-send-mode)
   (setq operator-chat--partial (concat operator-chat--partial string))
   (let ((insert-pos (if (and operator-chat--prompt-marker
                              (marker-buffer operator-chat--prompt-marker))
@@ -193,6 +212,7 @@ name restored (see `operator-chat--render-line')."
            :service operator-chat-port
            :filter #'operator-chat--filter
            :sentinel #'operator-chat--sentinel))
+    (operator-chat--maybe-send-mode t)
     (message "Connected to %s:%d"
              operator-chat-host operator-chat-port)))
 
@@ -216,6 +236,7 @@ Connects first if not already connected."
   (unless (and operator-chat--process
                (process-live-p operator-chat--process))
     (operator-chat-connect))
+  (operator-chat--maybe-send-mode)
   (process-send-string operator-chat--process
                        (format "%s: %s\n" operator-chat-name message))
   ;; Echo what was sent, so the buffer shows the whole conversation.
@@ -296,6 +317,7 @@ is inserted afterwards."
          (trimmed (string-trim text)))
     (when (string-empty-p trimmed)
       (user-error "Empty message"))
+    (operator-chat--maybe-send-mode)
     (dolist (line (split-string trimmed "\n"))
       (let ((l (string-trim line)))
         (unless (string-empty-p l)

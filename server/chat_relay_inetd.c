@@ -11,6 +11,8 @@
  *     is dropped. The session tag is internal metadata for local-echo
  *     suppression only: it is stripped before forwarding, so no client
  *     ever sees it, and it never reaches the log.
+ *     (^MODE polling-ceiling lines, below, are likewise consumed by the
+ *     server itself: timing only, never forwarded or logged.)
  *   - Log file (for humans): append-only history the operator reads later.
  *     Protocol keepalive lines (HAVE/ACK, every ~30 s) are NOT written
  *     here, so the log stays readable (~2880 fewer lines/day). Nothing
@@ -43,9 +45,20 @@
  *   offset to 0 and re-reads from the start, so queue rotation never
  *   strands a reader. Log rotation affects no reader; nobody polls it.
  *
- * Polling: 10 seconds. The clients exchange a few messages an hour at
- * most, and the clients check for new lines every 30 s anyway, so a 1 s
- * poll would just burn CPU and disk I/O on a minimal box for no benefit.
+ * Polling: hybrid adaptive + command (design approved 2026-12-14).
+ * Each connection process polls the queue at an interval that adapts to
+ * append frequency within a ceiling set by the client with a control
+ * line "^MODE boost|mid|idle". Like HAVE/ACK, ^MODE lines are neither
+ * forwarded nor logged; only the timing changes, never the content, so
+ * the server still adds nothing and subtracts nothing that any client
+ * can see. Ceilings/floors: idle 15 s/2 s, mid 2 s/500 ms, boost
+ * 500 ms/200 ms. boost expires after 120 s and mid after 600 s back to
+ * idle, so a forgotten mode cannot pin the box at fast polling. The
+ * 15 s idle ceiling (not 30 s) keeps HAVE forwarding within half the
+ * clients' 30 s keepalive period. State is per-connection only; the
+ * receiving side's poll decides its own latency, so both clients send
+ * ^MODE on activity. Future ideal: kqueue EVFILT_VNODE on the queue
+ * file instead of polling at all.
  * The relay is a dumb forwarder only: it does NOT do retransmission.
  * Reliability (sequence numbers, ACKs, retransmission) is end-to-end,
  * between the two clients, like TCP -- not in the relay, like HDLC.
@@ -93,7 +106,50 @@
 #define MAX_LOG_SIZE (1024 * 1024)        /* rotate either file at 1 MB */
 #define MIN_DISK_FREE (10 * 1024 * 1024)  /* act when free space < 10 MB */
 #define MAX_FORWARD_PER_POLL 100          /* lines forwarded per poll */
-#define POLL_TIMEOUT_MS 10000             /* 10 s poll: clients check every 30 s, so 10 s is plenty */
+#define MAX_FORWARD_BOOST 500             /* boost: 100 would cap a CHUNK burst */
+/* Hybrid polling ceilings/floors (ms) and mode expiry (s). */
+#define IDLE_CEILING_MS 15000
+#define IDLE_FLOOR_MS 2000
+#define MID_CEILING_MS 2000
+#define MID_FLOOR_MS 500
+#define MID_EXPIRY_S 600
+#define BOOST_CEILING_MS 500
+#define BOOST_FLOOR_MS 200
+#define BOOST_EXPIRY_S 120
+
+/* Per-connection polling state. Default idle. */
+static int poll_ceiling_ms = IDLE_CEILING_MS;
+static int poll_floor_ms = IDLE_FLOOR_MS;
+static int poll_interval_ms = IDLE_CEILING_MS;
+static int max_forward = MAX_FORWARD_PER_POLL;
+static time_t mode_expiry = 0; /* 0 = idle, never expires */
+
+static void set_mode(int ceiling_ms, int floor_ms, int expiry_s, int fwd) {
+    poll_ceiling_ms = ceiling_ms;
+    poll_floor_ms = floor_ms;
+    max_forward = fwd;
+    mode_expiry = expiry_s ? time(NULL) + expiry_s : 0;
+    if (poll_interval_ms > ceiling_ms) poll_interval_ms = ceiling_ms;
+    if (poll_interval_ms < floor_ms) poll_interval_ms = floor_ms;
+}
+
+/* "^MODE boost|mid|idle": set this connection's polling ceiling.
+ * Returns 1 if the line was a MODE control line (consumed here, never
+ * queued, forwarded, or logged -- same treatment as HAVE/ACK in the
+ * log). Whole-line match only, so message bodies cannot trigger it. */
+static int handle_mode_line(const char *line) {
+    if (strcmp(line, "^MODE boost") == 0)
+        set_mode(BOOST_CEILING_MS, BOOST_FLOOR_MS, BOOST_EXPIRY_S,
+                 MAX_FORWARD_BOOST);
+    else if (strcmp(line, "^MODE mid") == 0)
+        set_mode(MID_CEILING_MS, MID_FLOOR_MS, MID_EXPIRY_S,
+                 MAX_FORWARD_PER_POLL);
+    else if (strcmp(line, "^MODE idle") == 0)
+        set_mode(IDLE_CEILING_MS, IDLE_FLOOR_MS, 0, MAX_FORWARD_PER_POLL);
+    else
+        return 0;
+    return 1;
+}
 
 static const char *logfile;    /* human-readable history: no HAVE/ACK */
 static const char *queuefile;  /* forwarding buffer: every line */
@@ -168,6 +224,8 @@ static void append_to(const char *path, int tag, const char *line) {
  * Message bodies travel in MSG frames and never start with "HAVE " or
  * "ACK ", so no user text is kept out of the log. */
 static void append_line(const char *line) {
+    if (handle_mode_line(line))
+        return; /* control line: timing only, never forwarded or logged */
     append_to(queuefile, 1, line);
     /* Skip HAVE (first 5 chars "HAVE ") and ACK (first 4 chars "ACK "). */
     if (strncmp(line, "HAVE ", 5) == 0 || strncmp(line, "ACK ", 4) == 0)
@@ -180,22 +238,22 @@ static void append_line(const char *line) {
  * processed; a trailing partial line is left for the next poll. At most
  * MAX_FORWARD_PER_POLL lines are sent per call, so a large backlog cannot
  * starve reading from our own client; the rest drains on later polls. */
-static void forward_new_lines(void) {
+static int forward_new_lines(void) {
     struct stat st;
-    if (stat(queuefile, &st) != 0) return;
+    if (stat(queuefile, &st) != 0) return 0;
     /* Queue got smaller (rotated/truncated while we run): re-read from 0. */
     if (read_offset > st.st_size) {
         read_offset = 0;
     }
     FILE *f = fopen(queuefile, "r");
-    if (!f) return;
+    if (!f) return 0;
     if (fseek(f, read_offset, SEEK_SET) != 0) {
         fclose(f);
-        return;
+        return 0;
     }
     char line[BUF_SIZE + 192];
     int forwarded = 0;
-    while (forwarded < MAX_FORWARD_PER_POLL && fgets(line, sizeof(line), f)) {
+    while (forwarded < max_forward && fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         if (len == 0 || line[len - 1] != '\n') {
             break; /* partial line: wait for it to complete */
@@ -213,6 +271,7 @@ static void forward_new_lines(void) {
         fflush(stdout);
     }
     fclose(f);
+    return forwarded;
 }
 
 int main(int argc, char *argv[]) {
@@ -247,10 +306,15 @@ int main(int argc, char *argv[]) {
     size_t inlen = 0;
     fd_set rfds;
     while (1) {
+        /* Mode expiry: fall back to idle so a forgotten boost/mid
+         * cannot pin this connection at fast polling. */
+        if (mode_expiry && time(NULL) >= mode_expiry)
+            set_mode(IDLE_CEILING_MS, IDLE_FLOOR_MS, 0,
+                     MAX_FORWARD_PER_POLL);
         FD_ZERO(&rfds);
         FD_SET(STDIN_FILENO, &rfds);
-        struct timeval tv = {POLL_TIMEOUT_MS / 1000,
-                             (POLL_TIMEOUT_MS % 1000) * 1000};
+        struct timeval tv = {poll_interval_ms / 1000,
+                             (poll_interval_ms % 1000) * 1000};
         int r = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -275,8 +339,22 @@ int main(int argc, char *argv[]) {
             size_t remaining = inlen - (size_t)(start - inbuf);
             memmove(inbuf, start, remaining);
             inlen = remaining;
+            /* Own client is active: a reply may follow, poll at floor. */
+            poll_interval_ms = poll_floor_ms;
         }
-        forward_new_lines();
+        int forwarded = forward_new_lines();
+        /* Adaptive interval within the mode ceiling: activity quarters
+         * the interval (down to the floor), silence doubles it (up to
+         * the ceiling). Frequency only; content is never inspected. */
+        if (forwarded > 0) {
+            poll_interval_ms /= 4;
+            if (poll_interval_ms < poll_floor_ms)
+                poll_interval_ms = poll_floor_ms;
+        } else {
+            poll_interval_ms *= 2;
+            if (poll_interval_ms > poll_ceiling_ms)
+                poll_interval_ms = poll_ceiling_ms;
+        }
     }
     return 0;
 }

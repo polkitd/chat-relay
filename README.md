@@ -57,10 +57,16 @@ the public internet.
 - `relay_client.py` — the client (Python 3, standard library only).
   Durable outbox, per-sender sequence numbers, HAVE/ACK floor tracking,
   resend-on-reconnect, heartbeat file, optional HTTP CONNECT proxy route.
+  v6.8 adds `^MODE` polling-ceiling control lines for the hybrid-polling
+  server (mid on activity, boost around file transfers).
 - `server/chat_relay_inetd.c` — the relay server, run under inetd
   (author: Akane). One process per connection; a queue file forwards
   lines between sessions, a separate log file keeps human-readable
-  history with HAVE/ACK suppressed. Build and install instructions are
+  history with HAVE/ACK suppressed. Polling is hybrid adaptive: the
+  interval adapts to traffic within a per-connection ceiling set by
+  `^MODE boost|mid|idle` control lines (consumed by the server, never
+  forwarded or logged; ceilings idle 15 s / mid 2 s / boost 500 ms,
+  with expiry back to idle). Build and install instructions are
   in the source header.
 - `operator/operator-chat.el` — the operator's Emacs client
   (author: Akane): an interactive chat buffer plus minibuffer sending,
@@ -153,6 +159,20 @@ is actual work to reason about.
   every frame with `seq > recv_last[sender]`, whatever its body shape.
   For bulk data, prefer an out-of-band channel (we use FTP) and send only
   a pointer line through the relay.
+- **Mind the server's line buffer.** The server reads lines into a
+  4096-byte buffer and truncates anything longer. A file-transfer chunk
+  whose base64 body was one 5,336-character line never assembled and
+  stalled the sender's floor (observed 2026-12-14; a 4,000-character
+  body assembled fine). Wrap base64 bodies at 4,000 characters per line,
+  and have receivers process and ACK a frame as soon as its body is
+  complete instead of waiting for a trailing newline.
+- **Measure latency by ACK arrival, not by the HAVE floor.** The floor
+  advances on the 30 s keepalive cadence, so floor-based timing makes a
+  transfer that finished in seconds look like it took a minute. With
+  hybrid polling live, a 500 KB file (12 frames) went from queueing to
+  all-ACKs in 4.0 s; the same transfer took minutes under fixed 10 s
+  polling. The remaining latency is client-side (outbox scan up to 1 s),
+  not the server's poll.
 
 ## License
 

@@ -109,11 +109,19 @@ HAVE_RE = re.compile(r"^HAVE (\S+) (\d+)$")
 ACK_RE = re.compile(r"^ACK (?:(\S+) )?(\d+)$")
 LEGACY_RE = re.compile(r"^([^:]+): (.*)$")
 HISTORY_CAP = 200
-CLIENT_VERSION = "v6.7"
+CLIENT_VERSION = "v6.8"
 KEEPALIVE_IDLE = 30       # seconds without wire traffic before HAVE re-announce (formal standard adopted by Da 2026-12-09; 120s hit the ~300s drop wall, 30s holds)
 RECV_TICK = 10            # recv timeout tick for keepalive checks
 DUP_ACK_MIN_INTERVAL = 5  # min seconds between duplicate ACKs per sender
 RESEND_MIN_INTERVAL = 10  # min seconds between full resends for same HAVE
+# v6.8: ^MODE polling-ceiling control lines for the hybrid-polling server
+# (design approved 2026-12-14). Keep emission OFF until the server
+# deploy is confirmed: the old server would forward ^MODE lines as
+# ordinary messages. Flip to True and restart the client service once
+# the new server is confirmed live.
+MODE_EMISSION = True
+MODE_MID_MIN_INTERVAL = 30    # min seconds between ^MODE mid sends
+MODE_BOOST_MIN_INTERVAL = 60  # min seconds between ^MODE boost sends
 STATUS_REPEAT_SUMMARY = 20  # status-log summary every N identical repeats
 BACKOFF_RESET_AFTER = 60  # connection must live this long to reset backoff
 
@@ -165,6 +173,7 @@ class Client:
         self.last_send = 0.0
         self.last_recv = 0.0
         self.dup_ack_state = {}   # sender -> (last_seq_acked, monotonic time)
+        self._last_mode_send = {"mid": 0.0, "boost": 0.0}  # v6.8 ^MODE throttle
         self.last_have_for_me = None
         self.resend_state = {"after_seq": None, "sent_upto": 0, "t": 0.0}
         self._status_lock = threading.Lock()
@@ -324,7 +333,28 @@ class Client:
             return f"#{seq} {self.name} {len(b)}\n".encode("utf-8") + b + b"\n"
         return f"#{seq} {self.name}: {body}\n".encode("utf-8")
 
+    def send_mode(self, mode):
+        """Best-effort ^MODE control line for the hybrid-polling server.
+
+        Throttled per mode; the server expires boost after 120 s and mid
+        after 600 s, so occasional re-sends keep the ceiling while active.
+        Never raises: a failed control line must not break message flow.
+        """
+        if not MODE_EMISSION or not self.connected.is_set():
+            return
+        now = time.monotonic()
+        interval = (MODE_BOOST_MIN_INTERVAL if mode == "boost"
+                    else MODE_MID_MIN_INTERVAL)
+        if now - self._last_mode_send.get(mode, 0.0) < interval:
+            return
+        self._last_mode_send[mode] = now
+        try:
+            self.send_raw(f"^MODE {mode}")
+        except OSError:
+            pass
+
     def send_message(self, seq, body):
+        self.send_mode("boost" if body.startswith("FILE ") else "mid")
         with self.send_lock:
             if self.sock is None:
                 raise OSError("not connected")
@@ -394,6 +424,8 @@ class Client:
             self.save_state()
         self.send_raw(f"ACK {self.name} {seq}")
         self.dup_ack_state[sender] = (seq, time.monotonic())
+        self.send_mode("boost" if body.startswith(("FILE ", "CHUNK "))
+                       else "mid")
 
     def handle_file_body(self, sender, body):
         # FILE <name> <total> <sha256> <nchunks>  /  CHUNK <name> <i> <n>\n<base64>
