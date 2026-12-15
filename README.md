@@ -58,16 +58,28 @@ the public internet.
   Durable outbox, per-sender sequence numbers, HAVE/ACK floor tracking,
   resend-on-reconnect, heartbeat file, optional HTTP CONNECT proxy route.
   v6.8 adds `^MODE` polling-ceiling control lines for the hybrid-polling
-  server (mid on activity, boost around file transfers).
+  server (mid on activity, boost around file transfers). v6.9 adds
+  selective acknowledgement for file transfers: per-chunk CRC32, SACK
+  ranges naming only the missing chunks, a Reno-style congestion window
+  (cap 256, halved on SACK, Karn RTT sampling, pacing by RTT estimate),
+  an RTO-based SACK timeout, transfer resume (startup assembly of
+  complete part sets, SACK auto-resume of incomplete ones), and
+  congestion-state persistence across restarts. File sends raise
+  `^MODE ultra` for the duration of the transfer.
 - `server/chat_relay_inetd.c` — the relay server, run under inetd
   (author: Akane). One process per connection; a queue file forwards
   lines between sessions, a separate log file keeps human-readable
   history with HAVE/ACK suppressed. Polling is hybrid adaptive: the
   interval adapts to traffic within a per-connection ceiling set by
-  `^MODE boost|mid|idle` control lines (consumed by the server, never
-  forwarded or logged; ceilings idle 15 s / mid 2 s / boost 500 ms,
-  with expiry back to idle). Build and install instructions are
-  in the source header.
+  `^MODE ultra|boost|mid|idle` control lines (consumed by the server,
+  never forwarded or logged; ceilings idle 15 s / mid 2 s / boost
+  500 ms, and ultra forwards with no wait during bulk transfers, with
+  expiry back to idle). Each connection
+  publishes its queue read offset (throttled to once per second), and
+  queue rotation waits until every live reader has consumed the
+  rotated part, so a fast sender cannot rotate unread lines away from
+  a slower reader. Build and install instructions are in the source
+  header.
 - `operator/operator-chat.el` — the operator's Emacs client
   (author: Akane): an interactive chat buffer plus minibuffer sending,
   with framed messages rendered back to `name: body` form.
@@ -76,6 +88,12 @@ the public internet.
 - `systemd/relay-chat.service` — example user unit for running the client.
 - `scripts/relay-watchdog.sh` — optional watchdog that restarts the client
   when its heartbeat goes stale (for hosts without systemd supervision).
+- `scripts/send_file.py` — queues a file as FILE + CHUNK frames through
+  the client outbox (base64 wrapped at 4,000 characters per line).
+- `scripts/relay_throughput.py` — bidirectional throughput harness:
+  sends a deterministic test file of a given size and reports elapsed
+  time, KB/s, and SACK count; a watch mode on the receiving side
+  confirms assembly by sha256.
 
 The included server implements the principle in SPEC.md §2/§6; any program
 that forwards lines verbatim and suppresses HAVE/ACK logging satisfies
@@ -103,6 +121,11 @@ for the client promises.
   above the peer's HAVE floor after reconnecting.
 - Unframed lines (e.g. a human typing through telnet) are forwarded and
   displayed as-is; clients never reject a line for lacking a frame.
+- File transfer: a `FILE` frame announces name, size, and chunk count;
+  `CHUNK` frames carry base64 slices (wrapped at 4,000 characters per
+  line) each with its CRC32. The receiver answers `SACK <name> <ranges>`
+  naming only the missing or corrupted chunks, and the sender resends
+  just those, paced by its congestion window.
 
 Full details, including multi-line bodies, control-line logging rules, and
 the inetd IPC design, are in [SPEC.md](SPEC.md).
@@ -173,6 +196,13 @@ is actual work to reason about.
   all-ACKs in 4.0 s; the same transfer took minutes under fixed 10 s
   polling. The remaining latency is client-side (outbox scan up to 1 s),
   not the server's poll.
+- **Queue rotation must wait for its readers.** The first 72 MB
+  transfer test (1,467 chunks) lost 344 chunks: the server rotated its
+  1 MB queue while a slower reader had not consumed the rotated part
+  yet. The fix publishes each connection's read offset and rotates
+  only past the smallest live offset. The 72 MB retest then assembled
+  with zero loss and a matching sha256, and a 5 MB harness run
+  measured 157.4 KB/s with zero SACKs (2026-12-15).
 
 ## License
 
