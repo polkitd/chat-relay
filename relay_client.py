@@ -53,7 +53,7 @@ v6 changes (2026-12-08; wire-compatible with v4 peers):
     that matches no protocol pattern (no "sender: " shape) used to be
     dropped after a status-log note, losing message tails that arrived
     as bare continuation lines (observed 2026-12-08 twice and
-    2026-12-11 07:11:55 JST, Den'emon's old-format example losing
+    2026-12-11 07:11:55 JST, an old-format example losing
     its final line). Such lines are now appended to the chat log:
     as a raw continuation line when a message was logged within
     120s (same message block), otherwise as "[HH:MM:SS] (unparsed)
@@ -101,15 +101,16 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
-DEFAULT_PROXY = os.environ.get("RELAY_PROXY", "")  # e.g. "proxy-host:3130"
+DEFAULT_PROXY = os.environ.get("RELAY_PROXY", "")
 SEQ_RE = re.compile(r"^#(\d+) ([^:]+): (.*)$")
 FRAME_RE = re.compile(r"^#(\d+) ([A-Za-z0-9_-]+) (\d+)$")
+CTL_LINE_RE = re.compile(r"^(ACK |HAVE |\^WIN |\^STATUS )")
 MAX_FRAME = 1_000_000
 HELLO_RE = re.compile(r"^HELLO (\S+)(?: (\d+))?$")
 HAVE_RE = re.compile(r"^HAVE (\S+) (\d+)$")
 ACK_RE = re.compile(r"^ACK (?:(\S+) )?(\d+)$")
 LEGACY_RE = re.compile(r"^([^:]+): (.*)$")
-HISTORY_CAP = 200
+HISTORY_CAP = 5000  # must cover a full 1467-CHUNK transfer plus chat
 CLIENT_VERSION = "v6.9"
 FRAME_LOG = os.environ.get("RELAY_FRAME_LOG") == "1"  # frame/ACK timing log, off unless measuring
 FRAME_STALL_TIMEOUT = 60  # v6.8: no-progress seconds before dropping an incomplete multi-line frame header and resyncing (CHUNK stall fix; raised 15->60 by timerfix)
@@ -121,7 +122,7 @@ RESEND_MIN_INTERVAL = 10  # min seconds between full resends for same HAVE
 # (design approved 2026-12-14; Akane server build sha256 0f4cd055...).
 # Emission stays OFF until the server deploy is confirmed: the old server
 # would forward ^MODE lines as ordinary messages. Flip to True and
-# restart the relay-chat service once Den'emon's deploy is confirmed.
+# restart the relay-chat service once the server deploy is confirmed.
 MODE_EMISSION = True
 MODE_MID_MIN_INTERVAL = 30    # min seconds between ^MODE mid sends
 MODE_BOOST_MIN_INTERVAL = 60  # min seconds between ^MODE boost sends
@@ -182,6 +183,8 @@ class Client:
         self.last_recv = 0.0
         self.dup_ack_state = {}   # sender -> (last_seq_acked, monotonic time)
         self._last_mode_send = {"mid": 0.0, "boost": 0.0}  # v6.8 ^MODE throttle
+        self.last_status = None     # last ^STATUS fields (dict) or None
+        self.last_status_t = 0.0    # monotonic time of last ^STATUS
         self.last_have_for_me = None
         self.resend_state = {"after_seq": None, "sent_upto": 0, "t": 0.0}
         self._status_lock = threading.Lock()
@@ -201,6 +204,20 @@ class Client:
             self.rtt_est = float(cc.get("rtt_est", self.rtt_est))
             self.rtt_var = float(cc.get("rtt_var", self.rtt_var))
         self._cc_saved_t = 0.0
+        self.cwnd = 4.0
+        self.ssthresh = self.CWND_MAX
+        self.rtt_est = 1.0
+        self.rtt_var = 0.5
+        self._send_times = {}
+        self._send_counts = {}
+        self._unacked_chunks = set()
+        self._sack_resending = set()
+        cc = self.state.get("cc") or {}
+        if cc:
+            self.cwnd = min(self.CWND_MAX, max(1.0, float(cc.get("cwnd", self.cwnd))))
+            self.ssthresh = max(2.0, float(cc.get("ssthresh", self.ssthresh)))
+            self.rtt_est = float(cc.get("rtt_est", self.rtt_est))
+            self.rtt_var = float(cc.get("rtt_var", self.rtt_var))
         self.ensure_file_subsystem()
 
     # ---------- state ----------
@@ -214,11 +231,13 @@ class Client:
                     "last_have_for_me": (int(s["last_have_for_me"])
                                          if s.get("last_have_for_me") is not None else None),
                     "first_hash": dict(s.get("first_hash", {})),
+                    "recv_seen": {k: sorted(int(x) for x in v)
+                                  for k, v in s.get("recv_seen", {}).items()},
                     "cc": s.get("cc")}
         except (OSError, ValueError):
             return {"recv_last": {}, "next_send_seq": 1, "history": {},
                     "outbox_offset": 0, "last_have_for_me": None,
-                    "first_hash": {}}
+                    "first_hash": {}, "recv_seen": {}}
 
     def save_state(self):
         tmp = self.statefile + ".tmp"
@@ -228,6 +247,7 @@ class Client:
                 "outbox_offset": self.state["outbox_offset"],
                 "last_have_for_me": self.state.get("last_have_for_me"),
                 "first_hash": self.state["first_hash"],
+                "recv_seen": self.state.get("recv_seen", {}),
                 "cc": {"cwnd": self.cwnd, "ssthresh": self.ssthresh,
                        "rtt_est": self.rtt_est, "rtt_var": self.rtt_var}}
         with open(tmp, "w", encoding="utf-8") as f:
@@ -373,6 +393,26 @@ class Client:
         except OSError:
             pass
 
+    def request_status(self):
+        """Ask the server for ^STATUS (queue/backlog for this connection).
+
+        The control line must reach the server exactly as "^MODE status"
+        at the start of a line: the server matches it with strcmp, so a
+        framed message ("#seq tae: ^MODE status") or any prefix is
+        forwarded and logged as ordinary text instead. send_raw puts the
+        line on the wire bare, which is what send_mode already relies on.
+        """
+        if not self.connected.is_set():
+            self.status("status request skipped: not connected")
+            return False
+        try:
+            self.send_raw("^MODE status")
+        except OSError:
+            self.status("status request failed: send error")
+            return False
+        self.status("status requested (^MODE status)")
+        return True
+
     # Congestion window in chunks, TCP-style (Reno): slow start (+1 per
     # ACK) until ssthresh, then congestion avoidance (+1/W per ACK).
     # SACK (loss) halves the window.  Pacing interval = RTT estimate / W.
@@ -480,7 +520,7 @@ class Client:
         h = hashlib.sha256((sender + "\x00" + body).encode("utf-8")).hexdigest()[:16]
         with self.state_lock:
             last = self.state["recv_last"].get(sender, 0)
-            if seq <= last:
+            if seq <= last or seq in self.state.get("recv_seen", {}).get(sender, []):
                 # A replayed original #1 has the same hash as the first
                 # #1 seen; a genuine numbering reset has a different one.
                 reset = (seq == 1 and last > 1
@@ -502,7 +542,17 @@ class Client:
                 self.handle_file_body(sender, body)
             else:
                 self.log_peer(f"#{seq} {sender}: {body}")
-            self.state["recv_last"][sender] = seq
+            # recv_last is the contiguous floor HAVE announces: only
+            # advance it across seqs actually seen, so a gap is not
+            # declared received and stays eligible for resend.
+            seen = set(self.state.setdefault("recv_seen", {}).get(sender, []))
+            seen.add(seq)
+            floor = self.state["recv_last"].get(sender, 0)
+            while floor + 1 in seen:
+                floor += 1
+                seen.discard(floor)
+            self.state["recv_last"][sender] = floor
+            self.state["recv_seen"][sender] = sorted(seen)[-5000:]
             if seq == 1:
                 self.state["first_hash"][sender] = h
             self.save_state()
@@ -760,16 +810,37 @@ class Client:
                 self.save_state()
 
     def handle_line(self, text):
+        if text.startswith("^STATUS "):
+            # Reply to our own ^MODE status: queue size/lines and this
+            # connection's backlog, answered by the server to this
+            # connection only (never forwarded or logged server-side).
+            fields = {}
+            for tok in text[8:].split():
+                k, _, v = tok.partition("=")
+                if k and v:
+                    try:
+                        fields[k] = int(v)
+                    except ValueError:
+                        fields[k] = v
+            self.last_status = fields
+            self.last_status_t = time.monotonic()
+            self.status(f"relay status: {text[8:]}")
+            self.log_peer(f"[relay status] {text[8:]}")
+            return
         m = re.match(r"^\^WIN ([0-9.]+)$", text)
         if m:
             # Receiver window advertisement: cap cwnd to the rate the
             # receiver can process, times our RTT estimate.
             rate = float(m.group(1))
-            if rate > 0:
-                cap = max(2.0, min(self.CWND_MAX, rate * max(self.rtt_est, 0.1)))
+            # Only trust a rate measured while the receiver was actually
+            # busy. A trickle rate just reflects our own throttling, and
+            # capping to it (floor 2, ssthresh dragged down too) locks
+            # cwnd at the floor in a feedback loop: slow -> low ^WIN ->
+            # slower. Observed 2026-12-15 bidirectional retest.
+            if rate >= 1.0:
+                cap = max(16.0, min(self.CWND_MAX, rate * max(self.rtt_est, 0.1)))
                 if self.cwnd > cap:
                     self.cwnd = cap
-                    self.ssthresh = max(2.0, cap)
             return
         m = HELLO_RE.match(text)
         if m:
@@ -888,6 +959,49 @@ class Client:
                 m = FRAME_RE.match(head)
                 if m and int(m.group(3)) <= MAX_FRAME:
                     length = int(m.group(3))
+                    if len(rest) < 6 and b"CHUNK ".startswith(rest):
+                        break  # cannot tell yet whether this is a CHUNK frame
+                    if rest.startswith(b"CHUNK "):
+                        # Line-oriented collection for CHUNK frames: the
+                        # server forwards its control queue (ACK/HAVE/^WIN)
+                        # ahead of bulk data, so control lines can land
+                        # between a CHUNK frame's body lines. Byte-counting
+                        # would absorb them into the body and corrupt it;
+                        # collect by lines instead, routing interleaved
+                        # control lines to handle_line. Base64 body lines
+                        # never match the control patterns (no spaces, no
+                        # caret), so this is unambiguous for CHUNK frames.
+                        lines = []
+                        collected = 0
+                        scan = rest
+                        complete = False
+                        while b"\n" in scan:
+                            ln, scan = scan.split(b"\n", 1)
+                            text = ln.decode("utf-8", "replace").rstrip("\r")
+                            if lines and CTL_LINE_RE.match(text):
+                                try:
+                                    self.handle_line(text)
+                                except OSError:
+                                    raise
+                                except Exception:
+                                    self.status_traceback("line handler error")
+                                continue
+                            lines.append(text)
+                            collected += len(ln) + 1
+                            if collected - 1 >= length:
+                                complete = True
+                                break
+                        if not complete:
+                            break  # wait for more body lines
+                        body = "\n".join(lines)
+                        buf = scan
+                        try:
+                            self.handle_seq(int(m.group(1)), m.group(2), body)
+                        except OSError:
+                            raise
+                        except Exception:
+                            self.status_traceback("frame handler error")
+                        continue
                     if len(rest) < length + 1:
                         break  # wait for the full body
                     body = rest[:length].decode("utf-8", "replace")
@@ -935,9 +1049,15 @@ class Client:
                 complete = chunk.split("\n")[:-1]
                 consumed = 0
                 new_seqs = []
+                want_status = False
                 for line in complete:
                     consumed += len(line.encode("utf-8")) + 1
                     if not line.strip():
+                        continue
+                    if line.strip() == "^MODE status":
+                        # Control request, not a message (see
+                        # request_status): consumed without a seq.
+                        want_status = True
                         continue
                     seq = self.state["next_send_seq"]
                     self.state["next_send_seq"] = seq + 1
@@ -948,6 +1068,8 @@ class Client:
                     while len(self.state["history"]) > HISTORY_CAP:
                         del self.state["history"][min(self.state["history"])]
                     self.save_state()
+            if want_status:
+                self.request_status()
             if self.connected.is_set():
                 for seq in new_seqs:
                     try:
@@ -958,6 +1080,8 @@ class Client:
 
     def _outbox_dir_once(self):
         """Each *.txt file in <outbox>.d is one whole message (multi-line ok)."""
+        if not self.connected.is_set():
+            return  # keep files until we can actually send them
         d = self.outbox + ".d"
         try:
             names = sorted(n for n in os.listdir(d) if n.endswith(".txt"))
@@ -974,6 +1098,12 @@ class Client:
                 body = body[:-1]
             if not body.strip():
                 os.remove(path)
+                continue
+            if body.strip() == "^MODE status":
+                # Control request, not a message: no seq, no history,
+                # sent bare so the server answers ^STATUS.
+                os.remove(path)
+                self.request_status()
                 continue
             with self.state_lock:
                 seq = self.state["next_send_seq"]
