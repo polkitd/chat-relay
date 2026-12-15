@@ -989,6 +989,10 @@ class Client:
                     haves = list(self.state["recv_last"].items())
                 for peer, n in haves:
                     self.send_raw(f"HAVE {peer} {n}")
+                # Stale unacked entries from a previous connection
+                # would pin the congestion window shut (observed
+                # 2026-12-15: one chunk per 15s window-wait deadline).
+                self._unacked_chunks.clear()
                 self.connected.set()
                 self.beat()
                 self.status(f"connected (client {CLIENT_VERSION}), "
