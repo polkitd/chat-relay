@@ -1,4 +1,4 @@
-/* chat_relay_inetd.c - inetd-based 2-way chat relay for a minimal box (fb15).
+/* chat_relay_inetd.c - inetd-based 2-way chat relay for a minimal box.
  *
  * inetd spawns one process per TCP connection, with the socket as stdin/stdout.
  * Two files, kept separate on purpose:
@@ -30,7 +30,7 @@
  * reused after a process exits, which would make a new process mistake old
  * lines for its own; the start time makes collisions near-impossible.
  *
- * Disk safety (fb15 is minimal), applied to each file independently:
+ * Disk safety (the host is minimal), applied to each file independently:
  *   - MAX_LOG_SIZE: when a file reaches this size, it is rotated: the old
  *     file is renamed to <file>.1 (one backup generation) and a fresh file
  *     is created immediately, so there is never a window with no file.
@@ -63,7 +63,7 @@
  *   gcc -O2 -o chat_relay chat_relay_inetd.c
  *   (add -static if the target box lacks the shared libc)
  *
- * Install (fb15):
+ * Install:
  *   cp chat_relay /usr/local/bin/
  *   touch /var/lib/chat.log /var/lib/chat.log.queue
  *   chmod 666 /var/lib/chat.log /var/lib/chat.log.queue
@@ -77,7 +77,7 @@
  *   (or add "chatrelay 18923/tcp" to /etc/services and use the name instead
  *    of the number.) Then restart/reload inetd.
  *
- * Both Muses then connect OUTBOUND to fb15:18923 (via their proxy CONNECT).
+ * Both clients then connect OUTBOUND to the relay host on port 18923.
  * Neither side needs to listen.
  *
  * Usage (only via inetd; argv[1] is the log file, argv[2] the optional
@@ -109,7 +109,7 @@
                                             * with unread data past this */
 #endif /* queue: 1 MB rotation truncated
                                            * unread CHUNKs during file
-                                           * transfer; fb15 is otherwise
+                                           * transfer; the host is otherwise
                                            * idle, so give it room */
 #define MIN_DISK_FREE (10 * 1024 * 1024)  /* act when free space < 10 MB */
 #define MAX_FORWARD_PER_POLL 100          /* lines forwarded per poll */
@@ -151,7 +151,7 @@ static void set_mode(int ceiling_ms, int floor_ms, int expiry_s, int fwd) {
 static int handle_mode_line(const char *line) {
     if (strcmp(line, "^MODE ultra") == 0)
         /* No-wait transfer: select timeout 0, forward immediately.
-         * fb15 does nothing else, so burning a core for up to
+         * the host does nothing else, so burning a core for up to
          * ULTRA_EXPIRY_S is acceptable (Den'emon, 2026-12-15). */
         set_mode(0, 0, ULTRA_EXPIRY_S, MAX_FORWARD_ULTRA);
     else if (strcmp(line, "^MODE boost") == 0)
