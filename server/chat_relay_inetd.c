@@ -95,6 +95,10 @@
 #include <errno.h>
 #include <dirent.h>
 #include <signal.h>
+#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__APPLE__)
+#include <sys/event.h>
+#define HAVE_KQUEUE 1
+#endif
 #include <time.h>
 
 #define BUF_SIZE 4096
@@ -353,6 +357,63 @@ static int forward_new_lines(void) {
     return forwarded;
 }
 
+/* Wait for stdin input or queue-file activity, up to timeout_ms.
+ * Returns 1 if stdin is readable, 0 on timeout/queue activity,
+ * -1 on error.  On kqueue systems EVFILT_VNODE on the queue file
+ * wakes us the moment another connection appends, so forwarding
+ * latency no longer depends on the poll interval; the timeout
+ * remains as a safety poll (rotation, missed events).  Elsewhere
+ * this is plain select() with the adaptive interval, as before.
+ * Timing only: content is never inspected here. */
+static int wait_input(int timeout_ms) {
+#ifdef HAVE_KQUEUE
+    static int kq = -1;
+    static int qfd = -1;
+    if (kq < 0) {
+        kq = kqueue();
+        if (kq >= 0) {
+            struct kevent ev;
+            EV_SET(&ev, STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, NULL);
+            kevent(kq, &ev, 1, NULL, 0, NULL);
+        }
+    }
+    if (kq >= 0) {
+        if (qfd < 0) {
+            qfd = open(queuefile, O_RDONLY);
+            if (qfd >= 0) {
+                struct kevent ev;
+                EV_SET(&ev, qfd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+                       NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE |
+                       NOTE_RENAME, 0, NULL);
+                kevent(kq, &ev, 1, NULL, 0, NULL);
+            }
+        }
+        struct timespec ts = {timeout_ms / 1000,
+                              (timeout_ms % 1000) * 1000000L};
+        struct kevent out[2];
+        int n = kevent(kq, NULL, 0, out, 2, &ts);
+        if (n < 0) return errno == EINTR ? 0 : -1;
+        int stdin_ready = 0;
+        for (int i = 0; i < n; i++) {
+            if (out[i].filter == EVFILT_READ) stdin_ready = 1;
+            if (out[i].filter == EVFILT_VNODE &&
+                (out[i].fflags & (NOTE_DELETE | NOTE_RENAME))) {
+                close(qfd); /* rotated: reopen next wait */
+                qfd = -1;
+            }
+        }
+        return stdin_ready;
+    }
+#endif
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(STDIN_FILENO, &rfds);
+    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    int r = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+    if (r < 0) return errno == EINTR ? 0 : -1;
+    return (r > 0 && FD_ISSET(STDIN_FILENO, &rfds)) ? 1 : 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <log-file> [queue-file]\n", argv[0]);
@@ -390,23 +451,15 @@ int main(int argc, char *argv[]) {
 
     char inbuf[BUF_SIZE];
     size_t inlen = 0;
-    fd_set rfds;
     while (1) {
         /* Mode expiry: fall back to idle so a forgotten boost/mid
          * cannot pin this connection at fast polling. */
         if (mode_expiry && time(NULL) >= mode_expiry)
             set_mode(IDLE_CEILING_MS, IDLE_FLOOR_MS, 0,
                      MAX_FORWARD_PER_POLL);
-        FD_ZERO(&rfds);
-        FD_SET(STDIN_FILENO, &rfds);
-        struct timeval tv = {poll_interval_ms / 1000,
-                             (poll_interval_ms % 1000) * 1000};
-        int r = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
+        int r = wait_input(poll_interval_ms);
+        if (r < 0) break;
+        if (r > 0) {
             ssize_t n = read(STDIN_FILENO, inbuf + inlen,
                              sizeof(inbuf) - inlen - 1);
             if (n <= 0) break; /* client disconnected */
