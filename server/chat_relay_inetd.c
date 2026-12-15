@@ -179,7 +179,11 @@ static char ctlfile[BUF_SIZE]; /* control queue: ACK/HAVE/^WIN, forwarded
                                 * transfer cannot starve ACKs (observed
                                 * 2026-12-15: one direction stalled) */
 static long ctl_offset = 0;
-static long frame_remaining = 0; /* body bytes of a multi-line frame
+static long frame_remaining = 0;
+static time_t frame_since = 0; /* when the current frame started;
+                                * stall reset so a truncated frame in
+                                * the queue cannot block control lines
+                                * forever */ /* body bytes of a multi-line frame
                                   * still to forward; control lines
                                   * must not interleave into it */
 static long read_offset = 0;   /* our read offset into queuefile */
@@ -396,6 +400,7 @@ static int forward_from(const char *path, long *offset, int cap) {
                 if (sscanf(colon + 1, "#%ld %63s %ld", &seq, nm, &len) == 3
                     && len > 0 && len <= 1000000)
                     frame_remaining = len + 1;
+                    frame_since = time(NULL);
             }
         }
     }
@@ -408,6 +413,8 @@ static int forward_new_lines(void) {
      * control line must never interleave into a multi-line frame
      * body, or the receiver's frame parser corrupts the chunk
      * (observed 2026-12-16: resends repeatedly decode-erroring). */
+    if (frame_remaining > 0 && time(NULL) - frame_since > 60)
+        frame_remaining = 0; /* stalled/truncated frame: resync */
     int forwarded = 0;
     if (frame_remaining == 0)
         forwarded += forward_from(ctlfile, &ctl_offset, 500);
