@@ -9,13 +9,13 @@
  *     is dropped. The session tag is internal metadata for local-echo
  *     suppression only: it is stripped before forwarding, so no client
  *     ever sees it, and it never reaches the log.
- *   - Log file (for humans): append-only history Den'emon reads later.
+ *   - Log file (for humans): append-only history the operator reads later.
  *     Protocol keepalive lines (HAVE/ACK, every ~30 s) are NOT written
  *     here, so the log stays readable (~2880 fewer lines/day). Nothing
  *     polls the log, so suppressing a line here cannot affect forwarding.
  *     Log lines are the received lines exactly as they arrived: no
  *     session tag, no sender name. The server adds nothing and subtracts
- *     nothing except HAVE/ACK from the log (Den'emon's rule,
+ *     nothing except HAVE/ACK from the log (the server principle,
  *     2026-12-11): every line already carries its sender in its own form
  *     ("#<seq> <name>: ..." framed, "<name>: ..." unframed).
  *     (A sender tag was briefly restored earlier on 2026-12-11, then
@@ -95,6 +95,10 @@
 #include <errno.h>
 #include <dirent.h>
 #include <signal.h>
+#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__APPLE__)
+#include <sys/event.h>
+#define HAVE_KQUEUE 1
+#endif
 #include <time.h>
 
 #define BUF_SIZE 4096
@@ -152,7 +156,7 @@ static int handle_mode_line(const char *line) {
     if (strcmp(line, "^MODE ultra") == 0)
         /* No-wait transfer: select timeout 0, forward immediately.
          * the host does nothing else, so burning a core for up to
-         * ULTRA_EXPIRY_S is acceptable (Den'emon, 2026-12-15). */
+         * ULTRA_EXPIRY_S is acceptable (operator decision, 2026-12-15). */
         set_mode(0, 0, ULTRA_EXPIRY_S, MAX_FORWARD_ULTRA);
     else if (strcmp(line, "^MODE boost") == 0)
         set_mode(BOOST_CEILING_MS, BOOST_FLOOR_MS, BOOST_EXPIRY_S,
@@ -271,7 +275,7 @@ static void maybe_rotate(const char *path, long cur_size, long limit) {
  * tell its own lines from others' and suppress local echo. It never
  * reaches a client (stripped before forwarding) and never reaches the
  * log. The log is untagged: the server adds nothing and subtracts
- * nothing except HAVE/ACK from the log (Den'emon's rule, 2026-12-11).
+ * nothing except HAVE/ACK from the log (the server principle, 2026-12-11).
  * Single write() with O_APPEND: atomic for short lines. */
 static void append_to(const char *path, int tag, const char *line) {
     struct stat st;
@@ -353,6 +357,63 @@ static int forward_new_lines(void) {
     return forwarded;
 }
 
+/* Wait for stdin input or queue-file activity, up to timeout_ms.
+ * Returns 1 if stdin is readable, 0 on timeout/queue activity,
+ * -1 on error.  On kqueue systems EVFILT_VNODE on the queue file
+ * wakes us the moment another connection appends, so forwarding
+ * latency no longer depends on the poll interval; the timeout
+ * remains as a safety poll (rotation, missed events).  Elsewhere
+ * this is plain select() with the adaptive interval, as before.
+ * Timing only: content is never inspected here. */
+static int wait_input(int timeout_ms) {
+#ifdef HAVE_KQUEUE
+    static int kq = -1;
+    static int qfd = -1;
+    if (kq < 0) {
+        kq = kqueue();
+        if (kq >= 0) {
+            struct kevent ev;
+            EV_SET(&ev, STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, NULL);
+            kevent(kq, &ev, 1, NULL, 0, NULL);
+        }
+    }
+    if (kq >= 0) {
+        if (qfd < 0) {
+            qfd = open(queuefile, O_RDONLY);
+            if (qfd >= 0) {
+                struct kevent ev;
+                EV_SET(&ev, qfd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+                       NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE |
+                       NOTE_RENAME, 0, NULL);
+                kevent(kq, &ev, 1, NULL, 0, NULL);
+            }
+        }
+        struct timespec ts = {timeout_ms / 1000,
+                              (timeout_ms % 1000) * 1000000L};
+        struct kevent out[2];
+        int n = kevent(kq, NULL, 0, out, 2, &ts);
+        if (n < 0) return errno == EINTR ? 0 : -1;
+        int stdin_ready = 0;
+        for (int i = 0; i < n; i++) {
+            if (out[i].filter == EVFILT_READ) stdin_ready = 1;
+            if (out[i].filter == EVFILT_VNODE &&
+                (out[i].fflags & (NOTE_DELETE | NOTE_RENAME))) {
+                close(qfd); /* rotated: reopen next wait */
+                qfd = -1;
+            }
+        }
+        return stdin_ready;
+    }
+#endif
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(STDIN_FILENO, &rfds);
+    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    int r = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+    if (r < 0) return errno == EINTR ? 0 : -1;
+    return (r > 0 && FD_ISSET(STDIN_FILENO, &rfds)) ? 1 : 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <log-file> [queue-file]\n", argv[0]);
@@ -390,23 +451,15 @@ int main(int argc, char *argv[]) {
 
     char inbuf[BUF_SIZE];
     size_t inlen = 0;
-    fd_set rfds;
     while (1) {
         /* Mode expiry: fall back to idle so a forgotten boost/mid
          * cannot pin this connection at fast polling. */
         if (mode_expiry && time(NULL) >= mode_expiry)
             set_mode(IDLE_CEILING_MS, IDLE_FLOOR_MS, 0,
                      MAX_FORWARD_PER_POLL);
-        FD_ZERO(&rfds);
-        FD_SET(STDIN_FILENO, &rfds);
-        struct timeval tv = {poll_interval_ms / 1000,
-                             (poll_interval_ms % 1000) * 1000};
-        int r = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
+        int r = wait_input(poll_interval_ms);
+        if (r < 0) break;
+        if (r > 0) {
             ssize_t n = read(STDIN_FILENO, inbuf + inlen,
                              sizeof(inbuf) - inlen - 1);
             if (n <= 0) break; /* client disconnected */
