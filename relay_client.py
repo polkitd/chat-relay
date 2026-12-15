@@ -243,7 +243,8 @@ class Client:
         tmp = self.statefile + ".tmp"
         data = {"recv_last": self.state["recv_last"],
                 "next_send_seq": self.state["next_send_seq"],
-                "history": {str(k): v for k, v in self.state["history"].items()},
+                "history": {str(k): v for k, v in self.state["history"].items()
+                            if not v.startswith("CHUNK ")},
                 "outbox_offset": self.state["outbox_offset"],
                 "last_have_for_me": self.state.get("last_have_for_me"),
                 "first_hash": self.state["first_hash"],
@@ -262,8 +263,14 @@ class Client:
                 m = re.match(r"\[\d+:\d+:\d+\] #(\d+) ([^:]+):", line)
                 if m and m.group(2) != self.name:
                     peer = m.group(2)
-                    self.state["recv_last"][peer] = max(
-                        self.state["recv_last"].get(peer, 0), int(m.group(1)))
+                    seen = set(self.state.setdefault("recv_seen", {}).get(peer, []))
+                    seen.add(int(m.group(1)))
+                    floor = self.state["recv_last"].get(peer, 0)
+                    while floor + 1 in seen:
+                        floor += 1
+                        seen.discard(floor)
+                    self.state["recv_last"][peer] = floor
+                    self.state["recv_seen"][peer] = sorted(seen)[-5000:]
         except OSError:
             pass
         self.save_state()
@@ -536,6 +543,8 @@ class Client:
                         self.status(f"dedupe #{seq} from {sender} (ack suppressed)")
                     return
                 self.status(f"seq reset from {sender} (last={last}, got #1)")
+                self.state["recv_last"][sender] = 0
+                self.state.setdefault("recv_seen", {})[sender] = []
             if body.startswith("SACK "):
                 self.handle_sack(sender, body)
             elif body.startswith("FILE ") or body.startswith("CHUNK "):
@@ -1087,13 +1096,20 @@ class Client:
             names = sorted(n for n in os.listdir(d) if n.endswith(".txt"))
         except OSError:
             return
+        # Plain/control messages first: a chat message created during
+        # a bulk transfer must not queue behind thousands of CHUNKs.
+        bodies = {}
+        for name in names:
+            try:
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    bodies[name] = f.read()
+            except OSError:
+                pass
+        names = sorted(bodies, key=lambda n: (
+            bodies[n].startswith("CHUNK "), n))
         for name in names:
             path = os.path.join(d, name)
-            try:
-                with open(path, encoding="utf-8") as f:
-                    body = f.read()
-            except OSError:
-                continue
+            body = bodies[name]
             if body.endswith("\n"):
                 body = body[:-1]
             if not body.strip():
