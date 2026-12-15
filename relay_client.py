@@ -368,7 +368,7 @@ class Client:
     # one CHUNK frame is ~65KB on the wire; CWND_MAX bounds unacked
     # chunks so the queue cannot be overrun.
     cwnd = 4.0
-    CWND_MAX = 16.0
+    CWND_MAX = 256.0  # queue 16MB / ~65KB per CHUNK
     ssthresh = CWND_MAX
     rtt_est = 1.0
     rtt_var = 0.5  # Jacobson/Karels deviation estimate
