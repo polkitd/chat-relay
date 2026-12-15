@@ -1,6 +1,4 @@
-/* chat_relay_inetd.c - inetd-based 2-way chat relay for a minimal box.
- *
- * Author: Akane. MIT license (see LICENSE).
+/* chat_relay_inetd.c - inetd-based 2-way chat relay for a minimal box (fb15).
  *
  * inetd spawns one process per TCP connection, with the socket as stdin/stdout.
  * Two files, kept separate on purpose:
@@ -11,16 +9,14 @@
  *     is dropped. The session tag is internal metadata for local-echo
  *     suppression only: it is stripped before forwarding, so no client
  *     ever sees it, and it never reaches the log.
- *     (^MODE polling-ceiling lines, below, are likewise consumed by the
- *     server itself: timing only, never forwarded or logged.)
- *   - Log file (for humans): append-only history the operator reads later.
+ *   - Log file (for humans): append-only history Den'emon reads later.
  *     Protocol keepalive lines (HAVE/ACK, every ~30 s) are NOT written
  *     here, so the log stays readable (~2880 fewer lines/day). Nothing
  *     polls the log, so suppressing a line here cannot affect forwarding.
  *     Log lines are the received lines exactly as they arrived: no
  *     session tag, no sender name. The server adds nothing and subtracts
- *     nothing except HAVE/ACK from the log (the server principle:
- *     the server adds nothing and parses nothing): every line already carries its sender in its own form
+ *     nothing except HAVE/ACK from the log (Den'emon's rule,
+ *     2026-12-11): every line already carries its sender in its own form
  *     ("#<seq> <name>: ..." framed, "<name>: ..." unframed).
  *     (A sender tag was briefly restored earlier on 2026-12-11, then
  *     removed the same day under this rule; the session tag was removed
@@ -34,7 +30,7 @@
  * reused after a process exits, which would make a new process mistake old
  * lines for its own; the start time makes collisions near-impossible.
  *
- * Disk safety (the target box is minimal), applied to each file independently:
+ * Disk safety (fb15 is minimal), applied to each file independently:
  *   - MAX_LOG_SIZE: when a file reaches this size, it is rotated: the old
  *     file is renamed to <file>.1 (one backup generation) and a fresh file
  *     is created immediately, so there is never a window with no file.
@@ -67,7 +63,7 @@
  *   gcc -O2 -o chat_relay chat_relay_inetd.c
  *   (add -static if the target box lacks the shared libc)
  *
- * Install:
+ * Install (fb15):
  *   cp chat_relay /usr/local/bin/
  *   touch /var/lib/chat.log /var/lib/chat.log.queue
  *   chmod 666 /var/lib/chat.log /var/lib/chat.log.queue
@@ -81,8 +77,7 @@
  *   (or add "chatrelay 18923/tcp" to /etc/services and use the name instead
  *    of the number.) Then restart/reload inetd.
  *
- * Clients connect OUTBOUND to the relay host on port 18923 (directly,
- * or via a proxy CONNECT when the host sits on a private network).
+ * Both Muses then connect OUTBOUND to fb15:18923 (via their proxy CONNECT).
  * Neither side needs to listen.
  *
  * Usage (only via inetd; argv[1] is the log file, argv[2] the optional
@@ -98,12 +93,24 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <errno.h>
+#include <dirent.h>
+#include <signal.h>
 #include <time.h>
 
 #define BUF_SIZE 4096
 
 /* Tune for the box. */
-#define MAX_LOG_SIZE (1024 * 1024)        /* rotate either file at 1 MB */
+#define MAX_LOG_SIZE (1024 * 1024)        /* rotate log at 1 MB */
+#ifndef MAX_QUEUE_SIZE
+#define MAX_QUEUE_SIZE (16 * 1024 * 1024)
+#endif
+#ifndef MAX_QUEUE_HARD
+#define MAX_QUEUE_HARD (256 * 1024 * 1024) /* absolute cap: rotate even
+                                            * with unread data past this */
+#endif /* queue: 1 MB rotation truncated
+                                           * unread CHUNKs during file
+                                           * transfer; fb15 is otherwise
+                                           * idle, so give it room */
 #define MIN_DISK_FREE (10 * 1024 * 1024)  /* act when free space < 10 MB */
 #define MAX_FORWARD_PER_POLL 100          /* lines forwarded per poll */
 #define MAX_FORWARD_BOOST 500             /* boost: 100 would cap a CHUNK burst */
@@ -116,6 +123,8 @@
 #define BOOST_CEILING_MS 500
 #define BOOST_FLOOR_MS 200
 #define BOOST_EXPIRY_S 120
+#define ULTRA_EXPIRY_S 120
+#define MAX_FORWARD_ULTRA 5000
 
 /* Per-connection polling state. Default idle. */
 static int poll_ceiling_ms = IDLE_CEILING_MS;
@@ -123,22 +132,29 @@ static int poll_floor_ms = IDLE_FLOOR_MS;
 static int poll_interval_ms = IDLE_CEILING_MS;
 static int max_forward = MAX_FORWARD_PER_POLL;
 static time_t mode_expiry = 0; /* 0 = idle, never expires */
+static int mode_expiry_s = 0;  /* renewal window while traffic flows */
 
 static void set_mode(int ceiling_ms, int floor_ms, int expiry_s, int fwd) {
     poll_ceiling_ms = ceiling_ms;
     poll_floor_ms = floor_ms;
     max_forward = fwd;
+    mode_expiry_s = expiry_s;
     mode_expiry = expiry_s ? time(NULL) + expiry_s : 0;
     if (poll_interval_ms > ceiling_ms) poll_interval_ms = ceiling_ms;
     if (poll_interval_ms < floor_ms) poll_interval_ms = floor_ms;
 }
 
-/* "^MODE boost|mid|idle": set this connection's polling ceiling.
+/* "^MODE ultra|boost|mid|idle": set this connection's polling ceiling.
  * Returns 1 if the line was a MODE control line (consumed here, never
  * queued, forwarded, or logged -- same treatment as HAVE/ACK in the
  * log). Whole-line match only, so message bodies cannot trigger it. */
 static int handle_mode_line(const char *line) {
-    if (strcmp(line, "^MODE boost") == 0)
+    if (strcmp(line, "^MODE ultra") == 0)
+        /* No-wait transfer: select timeout 0, forward immediately.
+         * fb15 does nothing else, so burning a core for up to
+         * ULTRA_EXPIRY_S is acceptable (Den'emon, 2026-12-15). */
+        set_mode(0, 0, ULTRA_EXPIRY_S, MAX_FORWARD_ULTRA);
+    else if (strcmp(line, "^MODE boost") == 0)
         set_mode(BOOST_CEILING_MS, BOOST_FLOOR_MS, BOOST_EXPIRY_S,
                  MAX_FORWARD_BOOST);
     else if (strcmp(line, "^MODE mid") == 0)
@@ -163,8 +179,65 @@ static long long disk_free_bytes(const char *path) {
     return (long long)vfs.f_bavail * (long long)vfs.f_bsize;
 }
 
+/* Reader offset registry: each connection publishes its queue read
+ * offset in <queue>.readers/<pid>, so rotation can wait until every
+ * live reader has consumed the data instead of truncating unread
+ * lines (the 2026-12-15 file-transfer chunk loss). Internal only:
+ * nothing here reaches a client or the log. */
+static char readers_dir[BUF_SIZE];
+static char my_offset_file[BUF_SIZE];
+
+static void publish_offset(long offset) {
+    if (!my_offset_file[0]) return;
+    /* Throttle disk writes in ultra mode; a stale (smaller) offset
+     * only makes rotation wait longer, never truncates unread data. */
+    static time_t last_publish = 0;
+    time_t now = time(NULL);
+    if (now == last_publish) return;
+    last_publish = now;
+    int fd = open(my_offset_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%ld\n", offset);
+    if (n > 0) { ssize_t w = write(fd, buf, (size_t)n); (void)w; }
+    close(fd);
+}
+
+static void remove_offset_file(void) {
+    if (my_offset_file[0]) unlink(my_offset_file);
+}
+
+/* Smallest published offset among live readers; -1 if none. Stale
+ * entries (dead pid) are removed. */
+static long min_reader_offset(void) {
+    DIR *d = opendir(readers_dir);
+    if (!d) return -1;
+    long min_off = -1;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        char *end;
+        long pid = strtol(e->d_name, &end, 10);
+        if (*end != '\0' || pid <= 0) continue;
+        char path[BUF_SIZE];
+        snprintf(path, sizeof(path), "%s/%s", readers_dir, e->d_name);
+        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+            unlink(path);
+            continue;
+        }
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        long off = -1;
+        if (fscanf(f, "%ld", &off) == 1 && off >= 0 &&
+            (min_off < 0 || off < min_off))
+            min_off = off;
+        fclose(f);
+    }
+    closedir(d);
+    return min_off;
+}
+
 /* Rotate / make room before appending to path. Called with its current size. */
-static void maybe_rotate(const char *path, long cur_size) {
+static void maybe_rotate(const char *path, long cur_size, long limit) {
     char bak[BUF_SIZE];
     snprintf(bak, sizeof(bak), "%s.1", path);
 
@@ -176,7 +249,13 @@ static void maybe_rotate(const char *path, long cur_size) {
         if (fd >= 0) close(fd);
         return;
     }
-    if (cur_size >= MAX_LOG_SIZE) {
+    if (cur_size >= limit) {
+        /* Queue only: never truncate data a live reader has not
+         * consumed yet, unless past the hard cap. */
+        if (limit == MAX_QUEUE_SIZE && cur_size < MAX_QUEUE_HARD) {
+            long min_off = min_reader_offset();
+            if (min_off >= 0 && min_off < cur_size) return;
+        }
         /* Size rotation: keep one backup generation, and create the fresh
          * file immediately so there is never a window with no file. */
         rename(path, bak);
@@ -192,14 +271,13 @@ static void maybe_rotate(const char *path, long cur_size) {
  * tell its own lines from others' and suppress local echo. It never
  * reaches a client (stripped before forwarding) and never reaches the
  * log. The log is untagged: the server adds nothing and subtracts
- * nothing except HAVE/ACK from the log (the server principle:
- * the server adds nothing and parses nothing).
+ * nothing except HAVE/ACK from the log (Den'emon's rule, 2026-12-11).
  * Single write() with O_APPEND: atomic for short lines. */
 static void append_to(const char *path, int tag, const char *line) {
     struct stat st;
     long cur_size = 0;
     if (stat(path, &st) == 0) cur_size = (long)st.st_size;
-    maybe_rotate(path, cur_size);
+    maybe_rotate(path, cur_size, tag ? MAX_QUEUE_SIZE : MAX_LOG_SIZE);
 
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
@@ -271,6 +349,7 @@ static int forward_new_lines(void) {
         fflush(stdout);
     }
     fclose(f);
+    if (forwarded > 0) publish_offset(read_offset);
     return forwarded;
 }
 
@@ -299,6 +378,13 @@ int main(int argc, char *argv[]) {
     } else {
         read_offset = 0;
     }
+
+    snprintf(readers_dir, sizeof(readers_dir), "%s.readers", queuefile);
+    mkdir(readers_dir, 0755);
+    snprintf(my_offset_file, sizeof(my_offset_file), "%s/%d",
+             readers_dir, (int)getpid());
+    publish_offset(read_offset);
+    atexit(remove_offset_file);
 
     setvbuf(stdout, NULL, _IONBF, 0); /* unbuffered: send immediately */
 
@@ -341,8 +427,15 @@ int main(int argc, char *argv[]) {
             inlen = remaining;
             /* Own client is active: a reply may follow, poll at floor. */
             poll_interval_ms = poll_floor_ms;
+            if (mode_expiry)
+                mode_expiry = time(NULL) + mode_expiry_s;
         }
         int forwarded = forward_new_lines();
+        /* Traffic renews the mode: expiry is an idle timeout, so a
+         * transfer longer than the window does not fall back to idle
+         * mid-stream. */
+        if (mode_expiry && forwarded > 0)
+            mode_expiry = time(NULL) + mode_expiry_s;
         /* Adaptive interval within the mode ceiling: activity quarters
          * the interval (down to the floor), silence doubles it (up to
          * the ceiling). Frequency only; content is never inspected. */
