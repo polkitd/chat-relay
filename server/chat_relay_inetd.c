@@ -179,6 +179,9 @@ static char ctlfile[BUF_SIZE]; /* control queue: ACK/HAVE/^WIN, forwarded
                                 * transfer cannot starve ACKs (observed
                                 * 2026-12-15: one direction stalled) */
 static long ctl_offset = 0;
+static long frame_remaining = 0; /* body bytes of a multi-line frame
+                                  * still to forward; control lines
+                                  * must not interleave into it */
 static long read_offset = 0;   /* our read offset into queuefile */
 static char session_id[64]; /* "<start-time>-<pid>" */
 
@@ -311,7 +314,32 @@ static void append_to(const char *path, int tag, const char *line) {
  * ~30 s and would bloat the human-readable log by ~2880 lines/day).
  * Message bodies travel in MSG frames and never start with "HAVE " or
  * "ACK ", so no user text is kept out of the log. */
+/* ^MODE status: reply to our own client only (never forwarded or
+ * logged) with queue size/lines and this connection's backlog, so
+ * congestion on the path is visible (2026-12-15). */
+static int handle_status_line(const char *line) {
+    if (strcmp(line, "^MODE status") != 0) return 0;
+    struct stat st;
+    long qbytes = 0, qlines = 0, cbytes = 0;
+    if (stat(queuefile, &st) == 0) qbytes = (long)st.st_size;
+    if (stat(ctlfile, &st) == 0) cbytes = (long)st.st_size;
+    FILE *f = fopen(queuefile, "r");
+    if (f) {
+        int ch;
+        while ((ch = fgetc(f)) != EOF)
+            if (ch == '\n') qlines++;
+        fclose(f);
+    }
+    long backlog = qbytes > read_offset ? qbytes - read_offset : 0;
+    printf("^STATUS queue_bytes=%ld queue_lines=%ld backlog_bytes=%ld ctl_bytes=%ld\n",
+           qbytes, qlines, backlog, cbytes);
+    fflush(stdout);
+    return 1;
+}
+
 static void append_line(const char *line) {
+    if (handle_status_line(line))
+        return;
     if (handle_mode_line(line))
         return; /* control line: timing only, never forwarded or logged */
     /* Control lines go to the priority queue and are not logged. */
@@ -357,15 +385,35 @@ static int forward_from(const char *path, long *offset, int cap) {
             continue; /* our own line */
         fputs(colon + 1, stdout);
         fflush(stdout);
+        if (path == queuefile) {
+            /* Frame header "#<seq> <name> <len>": the next <len>
+             * body bytes (+newline) belong to this frame. */
+            if (frame_remaining > 0) {
+                frame_remaining -= (long)strlen(colon + 1);
+                if (frame_remaining < 0) frame_remaining = 0;
+            } else {
+                long seq, len; char nm[64];
+                if (sscanf(colon + 1, "#%ld %63s %ld", &seq, nm, &len) == 3
+                    && len > 0 && len <= 1000000)
+                    frame_remaining = len + 1;
+            }
+        }
     }
     fclose(f);
     return forwarded;
 }
 
 static int forward_new_lines(void) {
-    /* Control first: ACKs must not queue behind bulk data. */
-    int forwarded = forward_from(ctlfile, &ctl_offset, 500);
+    /* Control first: ACKs must not queue behind bulk data.  But a
+     * control line must never interleave into a multi-line frame
+     * body, or the receiver's frame parser corrupts the chunk
+     * (observed 2026-12-16: resends repeatedly decode-erroring). */
+    int forwarded = 0;
+    if (frame_remaining == 0)
+        forwarded += forward_from(ctlfile, &ctl_offset, 500);
     forwarded += forward_from(queuefile, &read_offset, max_forward);
+    if (frame_remaining == 0)
+        forwarded += forward_from(ctlfile, &ctl_offset, 500);
     if (forwarded > 0) publish_offset(read_offset);
     return forwarded;
 }
