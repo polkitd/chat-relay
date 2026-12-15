@@ -9,13 +9,13 @@
  *     is dropped. The session tag is internal metadata for local-echo
  *     suppression only: it is stripped before forwarding, so no client
  *     ever sees it, and it never reaches the log.
- *   - Log file (for humans): append-only history Den'emon reads later.
+ *   - Log file (for humans): append-only history the operator reads later.
  *     Protocol keepalive lines (HAVE/ACK, every ~30 s) are NOT written
  *     here, so the log stays readable (~2880 fewer lines/day). Nothing
  *     polls the log, so suppressing a line here cannot affect forwarding.
  *     Log lines are the received lines exactly as they arrived: no
  *     session tag, no sender name. The server adds nothing and subtracts
- *     nothing except HAVE/ACK from the log (Den'emon's rule,
+ *     nothing except HAVE/ACK from the log (the server principle,
  *     2026-12-11): every line already carries its sender in its own form
  *     ("#<seq> <name>: ..." framed, "<name>: ..." unframed).
  *     (A sender tag was briefly restored earlier on 2026-12-11, then
@@ -156,7 +156,7 @@ static int handle_mode_line(const char *line) {
     if (strcmp(line, "^MODE ultra") == 0)
         /* No-wait transfer: select timeout 0, forward immediately.
          * the host does nothing else, so burning a core for up to
-         * ULTRA_EXPIRY_S is acceptable (Den'emon, 2026-12-15). */
+         * ULTRA_EXPIRY_S is acceptable (operator decision, 2026-12-15). */
         set_mode(0, 0, ULTRA_EXPIRY_S, MAX_FORWARD_ULTRA);
     else if (strcmp(line, "^MODE boost") == 0)
         set_mode(BOOST_CEILING_MS, BOOST_FLOOR_MS, BOOST_EXPIRY_S,
@@ -275,7 +275,7 @@ static void maybe_rotate(const char *path, long cur_size, long limit) {
  * tell its own lines from others' and suppress local echo. It never
  * reaches a client (stripped before forwarding) and never reaches the
  * log. The log is untagged: the server adds nothing and subtracts
- * nothing except HAVE/ACK from the log (Den'emon's rule, 2026-12-11).
+ * nothing except HAVE/ACK from the log (the server principle, 2026-12-11).
  * Single write() with O_APPEND: atomic for short lines. */
 static void append_to(const char *path, int tag, const char *line) {
     struct stat st;

@@ -6,6 +6,10 @@ import json, os, re, time
 # directory your relay_client.py runs from.
 CHAT = os.environ.get("RELAY_CHAT_DIR",
                       os.path.expanduser("~/direct_chat"))
+if not os.path.exists(os.path.join(CHAT, "heartbeat.txt")):
+    raise SystemExit(
+        f"no relay state under {CHAT!r}; "
+        "set RELAY_CHAT_DIR to the client's working directory")
 hb = open(os.path.join(CHAT, "heartbeat.txt")).read().strip()
 state = json.load(open(os.path.join(CHAT, "relay_client_state.json")))
 status = open(os.path.join(CHAT, "relay_client_status.log")).read()
