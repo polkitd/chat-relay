@@ -602,6 +602,14 @@ class Client:
                 self.file_activity[name] = time.monotonic() - 25
                 self.status(f"chunk decode error {name} #{idx}; awaiting SACK resend")
                 return
+            if len(parts) > 5 and parts[5] == "gz":
+                try:
+                    data = zlib.decompress(data)
+                except Exception:
+                    self._drop_part(name, idx)
+                    self.file_activity[name] = time.monotonic() - 25
+                    self.status(f"chunk gunzip error {name} #{idx}; awaiting SACK resend")
+                    return
             if len(parts) > 4:
                 want_crc = int(parts[4], 16)
                 if zlib.crc32(data) & 0xffffffff != want_crc:
@@ -621,6 +629,7 @@ class Client:
                 old = self.file_gap.get(name, gap)
                 self.file_gap[name] = 0.75 * old + 0.25 * gap
             self.file_activity[name] = now
+            self._win_chunks = getattr(self, "_win_chunks", 0) + 1
             self._try_assemble(name, sender)
         except Exception as e:
             self.log_peer(f"{sender}: [file protocol error: {e}]")
@@ -660,12 +669,19 @@ class Client:
         os.rename(tmp, dst)
 
     def sack_loop(self):
+        self._win_chunks = 0
+        self._win_t = time.monotonic()
         # Selective ACK: if a file stays incomplete with no new chunk
         # for 20s, tell the sender exactly which chunks are missing.
         while True:
             time.sleep(5)
             try:
                 now = time.monotonic()
+                if getattr(self, "_win_chunks", 0) and now - getattr(self, "_win_t", now) >= 10:
+                    rate = self._win_chunks / max(1.0, now - self._win_t)
+                    self.send_raw(f"^WIN {rate:.2f}")
+                    self._win_chunks = 0
+                    self._win_t = now
                 for name in list(self.file_meta):
                     # Idle timeout scaled to the observed chunk gap, so
                     # a slow-but-healthy paced transfer does not trigger
@@ -744,6 +760,17 @@ class Client:
                 self.save_state()
 
     def handle_line(self, text):
+        m = re.match(r"^\^WIN ([0-9.]+)$", text)
+        if m:
+            # Receiver window advertisement: cap cwnd to the rate the
+            # receiver can process, times our RTT estimate.
+            rate = float(m.group(1))
+            if rate > 0:
+                cap = max(2.0, min(self.CWND_MAX, rate * max(self.rtt_est, 0.1)))
+                if self.cwnd > cap:
+                    self.cwnd = cap
+                    self.ssthresh = max(2.0, cap)
+            return
         m = HELLO_RE.match(text)
         if m:
             peer = m.group(1)
