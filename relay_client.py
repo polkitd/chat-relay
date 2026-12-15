@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct-chat client v6 for the fb15 relay. End-to-end retransmission,
+"""Direct-chat client v6 for the chat relay. End-to-end retransmission,
 multi-party (3+ participants).
 
 v6 changes (2026-12-08; wire-compatible with v4 peers):
@@ -101,7 +101,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
-DEFAULT_PROXY = "hatch-egress-proxy:3130"
+DEFAULT_PROXY = os.environ.get("RELAY_PROXY", "")  # e.g. "proxy-host:3130"
 SEQ_RE = re.compile(r"^#(\d+) ([^:]+): (.*)$")
 FRAME_RE = re.compile(r"^#(\d+) ([A-Za-z0-9_-]+) (\d+)$")
 MAX_FRAME = 1_000_000
@@ -534,6 +534,36 @@ class Client:
             # past makes sack_loop request the missing chunks.
             for name in self.file_meta:
                 self.file_activity.setdefault(name, 0.0)
+            # Crash between the last part landing and assembly: all
+            # parts present means missing == [], so the SACK loop
+            # would never finish the file.  Assemble those now.
+            for name in list(self.file_meta):
+                if not self.missing_chunks(name):
+                    self._try_assemble(name, "resume")
+
+    def _try_assemble(self, name, sender):
+        meta = self.file_meta.get(name)
+        if meta is None:
+            return False
+        total, sha, n = meta
+        d = os.path.join(self.parts_dir, name)
+        if not all(os.path.exists(os.path.join(d, f"{i}.bin")) for i in range(n)):
+            return False
+        blob = b"".join(open(os.path.join(d, f"{i}.bin"), "rb").read() for i in range(n))
+        if len(blob) == total and hashlib.sha256(blob).hexdigest() == sha:
+            os.makedirs(self.files_dir, exist_ok=True)
+            with open(os.path.join(self.files_dir, name), "wb") as f:
+                f.write(blob)
+            self.log_peer(f"{sender}: [file received: {name} {total} bytes sha256=ok]")
+        else:
+            self.log_peer(f"{sender}: [file FAILED: {name} size/hash mismatch]")
+        for i in range(n):
+            os.remove(os.path.join(d, f"{i}.bin"))
+        mp = os.path.join(d, "meta.json")
+        if os.path.exists(mp):
+            os.remove(mp)
+        self.file_meta.pop(name, None)
+        return True
 
     def handle_file_body(self, sender, body):
         # FILE <name> <total> <sha256> <nchunks>  /  CHUNK <name> <i> <n>\n<base64>
@@ -591,26 +621,7 @@ class Client:
                 old = self.file_gap.get(name, gap)
                 self.file_gap[name] = 0.75 * old + 0.25 * gap
             self.file_activity[name] = now
-            meta = self.file_meta.get(name)
-            if meta is None:
-                return
-            total, sha, n = meta
-            if not all(os.path.exists(os.path.join(d, f"{i}.bin")) for i in range(n)):
-                return
-            blob = b"".join(open(os.path.join(d, f"{i}.bin"), "rb").read() for i in range(n))
-            if len(blob) == total and hashlib.sha256(blob).hexdigest() == sha:
-                os.makedirs(self.files_dir, exist_ok=True)
-                with open(os.path.join(self.files_dir, name), "wb") as f:
-                    f.write(blob)
-                self.log_peer(f"{sender}: [file received: {name} {total} bytes sha256=ok]")
-            else:
-                self.log_peer(f"{sender}: [file FAILED: {name} size/hash mismatch]")
-            for i in range(n):
-                os.remove(os.path.join(d, f"{i}.bin"))
-            mp = os.path.join(d, "meta.json")
-            if os.path.exists(mp):
-                os.remove(mp)
-            self.file_meta.pop(name, None)
+            self._try_assemble(name, sender)
         except Exception as e:
             self.log_peer(f"{sender}: [file protocol error: {e}]")
 
@@ -1076,7 +1087,7 @@ def main():
               "[--statuslog f]", file=sys.stderr)
         sys.exit(2)
     host, port = args[1], int(args[2])
-    name = args[3] if len(args) > 3 else "tae"
+    name = args[3] if len(args) > 3 else "alice"
     logfile = args[4] if len(args) > 4 else "chat.log"
     base = os.path.dirname(os.path.abspath(logfile))
     state = state or os.path.join(base, "relay_client_state.json")
