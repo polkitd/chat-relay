@@ -1,49 +1,46 @@
 #!/usr/bin/env python3
-"""Queue a file for sending via relay_client's outbox.d (FILE/CHUNK protocol).
+"""Send a file to Tae via the relay: FILE + CHUNK frames through the outbox.
 
-Usage: python3 send_file.py <file> [--outbox <outbox.txt path>]
-Writes ordered message files into <outbox>.d/; the running client sends
-them in filename order as framed messages. The receiver reassembles and
-verifies sha256.
+Usage: send_file.py <path> [remote_name]
+Base64 wrapped every 4000 chars (server 4096-byte line limit).
+The relay client sends ^MODE boost before the FILE frame.
 """
-import argparse, base64, hashlib, json, os, sys, zlib
+import base64, hashlib, json, os, sys, time, zlib
 
-CHUNK = 49152  # raw bytes per chunk -> 65536 base64 chars
-B64_LINE = 4000  # wrap base64 lines: the relay server truncates lines at 4096 bytes (confirmed 2026-12-14)
+OUTBOX = os.path.expanduser("~/workspace/chat/outbox.txt.d")
+CHUNK_RAW = 49152
+WRAP = 4000
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("file")
-    ap.add_argument("--outbox", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "longtext_outbox.txt"))
-    a = ap.parse_args()
-    data = open(a.file, "rb").read()
-    name = os.path.basename(a.file)
+    path = sys.argv[1]
+    name = sys.argv[2] if len(sys.argv) > 2 else os.path.basename(path)
+    data = open(path, "rb").read()
     sha = hashlib.sha256(data).hexdigest()
-    chunks = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)] or [b""]
-    d = a.outbox + ".d"
-    os.makedirs(d, exist_ok=True)
-    existing = [f for f in os.listdir(d) if f[:4].isdigit()]
-    base = max([int(f[:4]) for f in existing], default=-1) + 1
-    with open(os.path.join(d, f"{base:04d}_{name}_header.txt"), "w") as f:
-        f.write(f"FILE {name} {len(data)} {sha} {len(chunks)}")
-    # Register the original so the client can answer SACK resend requests.
-    registry_path = os.path.join(os.path.dirname(os.path.abspath(a.outbox)), "sent_files.json")
-    registry = {}
-    if os.path.exists(registry_path):
-        try:
-            registry = json.load(open(registry_path))
-        except Exception:
-            registry = {}
-    registry[name] = os.path.abspath(a.file)
-    with open(registry_path, "w") as f:
-        json.dump(registry, f)
+    chunks = [data[i:i+CHUNK_RAW] for i in range(0, len(data), CHUNK_RAW)] or [b""]
+    stamp = f"{int(time.time()*1000)}"
+    frames = [f"FILE {name} {len(data)} {sha} {len(chunks)}"]
     for i, c in enumerate(chunks):
         b64 = base64.b64encode(c).decode()
-        wrapped = "\n".join(b64[j:j + B64_LINE] for j in range(0, len(b64), B64_LINE))
+        wrapped = "\n".join(b64[j:j+WRAP] for j in range(0, len(b64), WRAP))
         crc = zlib.crc32(c) & 0xffffffff
-        with open(os.path.join(d, f"{base + 1 + i:04d}_{name}_chunk{i}.txt"), "w") as f:
-            f.write(f"CHUNK {name} {i} {len(chunks)} {crc:08x}\n{wrapped}")
-    print(f"queued {name}: {len(data)} bytes, {len(chunks)} chunks, sha256={sha}")
+        gz = zlib.compress(c, 6)
+        if len(gz) < len(c) * 0.9:
+            b64 = base64.b64encode(gz).decode()
+            wrapped = "\n".join(b64[j:j+WRAP] for j in range(0, len(b64), WRAP))
+            frames.append(f"CHUNK {name} {i} {len(chunks)} {crc:08x} gz\n{wrapped}")
+        else:
+            frames.append(f"CHUNK {name} {i} {len(chunks)} {crc:08x}\n{wrapped}")
+    for i, f in enumerate(frames):
+        tmp = os.path.join(OUTBOX, f".sendfile_{stamp}_{i:04d}.tmp")
+        dst = os.path.join(OUTBOX, f"sendfile_{stamp}_{i:04d}.txt")
+        with open(tmp, "w") as fh:
+            fh.write(f + "\n")
+        os.rename(tmp, dst)
+    rp = os.path.expanduser("~/workspace/chat/sent_files.json")
+    registry = json.load(open(rp)) if os.path.exists(rp) else {}
+    registry[name] = os.path.abspath(path)
+    json.dump(registry, open(rp, "w"))
+    print(f"queued {name}: {len(data)} bytes, {len(chunks)} chunks, sha256 {sha}")
 
 if __name__ == "__main__":
     main()

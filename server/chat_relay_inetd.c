@@ -128,7 +128,8 @@
 #define BOOST_FLOOR_MS 200
 #define BOOST_EXPIRY_S 120
 #define ULTRA_EXPIRY_S 120
-#define MAX_FORWARD_ULTRA 5000
+#define MAX_FORWARD_ULTRA 500 /* fairness: one direction must not
+                               * monopolise a poll cycle */
 
 /* Per-connection polling state. Default idle. */
 static int poll_ceiling_ms = IDLE_CEILING_MS;
@@ -172,7 +173,12 @@ static int handle_mode_line(const char *line) {
 }
 
 static const char *logfile;    /* human-readable history: no HAVE/ACK */
-static const char *queuefile;  /* forwarding buffer: every line */
+static const char *queuefile;  /* forwarding buffer: data lines */
+static char ctlfile[BUF_SIZE]; /* control queue: ACK/HAVE/^WIN, forwarded
+                                * ahead of data so bidirectional bulk
+                                * transfer cannot starve ACKs (observed
+                                * 2026-12-15: one direction stalled) */
+static long ctl_offset = 0;
 static long read_offset = 0;   /* our read offset into queuefile */
 static char session_id[64]; /* "<start-time>-<pid>" */
 
@@ -308,10 +314,13 @@ static void append_to(const char *path, int tag, const char *line) {
 static void append_line(const char *line) {
     if (handle_mode_line(line))
         return; /* control line: timing only, never forwarded or logged */
-    append_to(queuefile, 1, line);
-    /* Skip HAVE (first 5 chars "HAVE ") and ACK (first 4 chars "ACK "). */
-    if (strncmp(line, "HAVE ", 5) == 0 || strncmp(line, "ACK ", 4) == 0)
+    /* Control lines go to the priority queue and are not logged. */
+    if (strncmp(line, "HAVE ", 5) == 0 || strncmp(line, "ACK ", 4) == 0 ||
+        strncmp(line, "^WIN ", 5) == 0) {
+        append_to(ctlfile, 1, line);
         return;
+    }
+    append_to(queuefile, 1, line);
     append_to(logfile, 0, line);
 }
 
@@ -320,27 +329,24 @@ static void append_line(const char *line) {
  * processed; a trailing partial line is left for the next poll. At most
  * MAX_FORWARD_PER_POLL lines are sent per call, so a large backlog cannot
  * starve reading from our own client; the rest drains on later polls. */
-static int forward_new_lines(void) {
+static int forward_from(const char *path, long *offset, int cap) {
     struct stat st;
-    if (stat(queuefile, &st) != 0) return 0;
-    /* Queue got smaller (rotated/truncated while we run): re-read from 0. */
-    if (read_offset > st.st_size) {
-        read_offset = 0;
-    }
-    FILE *f = fopen(queuefile, "r");
+    if (stat(path, &st) != 0) return 0;
+    if (*offset > st.st_size) *offset = 0;
+    FILE *f = fopen(path, "r");
     if (!f) return 0;
-    if (fseek(f, read_offset, SEEK_SET) != 0) {
+    if (fseek(f, *offset, SEEK_SET) != 0) {
         fclose(f);
         return 0;
     }
     char line[BUF_SIZE + 192];
     int forwarded = 0;
-    while (forwarded < max_forward && fgets(line, sizeof(line), f)) {
+    while (forwarded < cap && fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         if (len == 0 || line[len - 1] != '\n') {
             break; /* partial line: wait for it to complete */
         }
-        read_offset = ftell(f);
+        *offset = ftell(f);
         forwarded++;
         char *colon = strchr(line, ':');
         if (!colon) continue;
@@ -353,6 +359,13 @@ static int forward_new_lines(void) {
         fflush(stdout);
     }
     fclose(f);
+    return forwarded;
+}
+
+static int forward_new_lines(void) {
+    /* Control first: ACKs must not queue behind bulk data. */
+    int forwarded = forward_from(ctlfile, &ctl_offset, 500);
+    forwarded += forward_from(queuefile, &read_offset, max_forward);
     if (forwarded > 0) publish_offset(read_offset);
     return forwarded;
 }
@@ -429,6 +442,7 @@ int main(int argc, char *argv[]) {
         snprintf(queue_default, sizeof(queue_default), "%s.queue", logfile);
         queuefile = queue_default;
     }
+    snprintf(ctlfile, sizeof(ctlfile), "%s.ctl", queuefile);
     snprintf(session_id, sizeof(session_id), "%ld-%d",
              (long)time(NULL), (int)getpid());
 
@@ -439,6 +453,7 @@ int main(int argc, char *argv[]) {
     } else {
         read_offset = 0;
     }
+    if (stat(ctlfile, &st) == 0) ctl_offset = st.st_size;
 
     snprintf(readers_dir, sizeof(readers_dir), "%s.readers", queuefile);
     mkdir(readers_dir, 0755);
