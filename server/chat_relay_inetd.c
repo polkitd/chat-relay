@@ -189,6 +189,12 @@ static char my_offset_file[BUF_SIZE];
 
 static void publish_offset(long offset) {
     if (!my_offset_file[0]) return;
+    /* Throttle disk writes in ultra mode; a stale (smaller) offset
+     * only makes rotation wait longer, never truncates unread data. */
+    static time_t last_publish = 0;
+    time_t now = time(NULL);
+    if (now == last_publish) return;
+    last_publish = now;
     int fd = open(my_offset_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
     char buf[32];

@@ -193,6 +193,15 @@ class Client:
         # resend fallback below still knows the resend floor.
         self.last_have_for_me = self.state.get("last_have_for_me")
         self.reconcile_with_log()
+        # 4. restore congestion state across restarts
+        cc = self.state.get("cc") or {}
+        if cc:
+            self.cwnd = min(self.CWND_MAX, max(1.0, float(cc.get("cwnd", self.cwnd))))
+            self.ssthresh = max(2.0, float(cc.get("ssthresh", self.ssthresh)))
+            self.rtt_est = float(cc.get("rtt_est", self.rtt_est))
+            self.rtt_var = float(cc.get("rtt_var", self.rtt_var))
+        self._cc_saved_t = 0.0
+        self.ensure_file_subsystem()
 
     # ---------- state ----------
     def load_state(self):
@@ -204,7 +213,8 @@ class Client:
                     "outbox_offset": int(s.get("outbox_offset", 0)),
                     "last_have_for_me": (int(s["last_have_for_me"])
                                          if s.get("last_have_for_me") is not None else None),
-                    "first_hash": dict(s.get("first_hash", {}))}
+                    "first_hash": dict(s.get("first_hash", {})),
+                    "cc": s.get("cc")}
         except (OSError, ValueError):
             return {"recv_last": {}, "next_send_seq": 1, "history": {},
                     "outbox_offset": 0, "last_have_for_me": None,
@@ -217,7 +227,9 @@ class Client:
                 "history": {str(k): v for k, v in self.state["history"].items()},
                 "outbox_offset": self.state["outbox_offset"],
                 "last_have_for_me": self.state.get("last_have_for_me"),
-                "first_hash": self.state["first_hash"]}
+                "first_hash": self.state["first_hash"],
+                "cc": {"cwnd": self.cwnd, "ssthresh": self.ssthresh,
+                       "rtt_est": self.rtt_est, "rtt_var": self.rtt_var}}
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f)
             f.flush()
@@ -499,8 +511,7 @@ class Client:
         self.send_mode("ultra" if body.startswith(("FILE ", "CHUNK "))
                        else "mid")
 
-    def handle_file_body(self, sender, body):
-        # FILE <name> <total> <sha256> <nchunks>  /  CHUNK <name> <i> <n>\n<base64>
+    def ensure_file_subsystem(self):
         if not hasattr(self, "file_meta"):
             base = os.path.dirname(os.path.abspath(self.logfile))
             self.files_dir = os.path.join(base, "files")
@@ -519,6 +530,14 @@ class Client:
                             self.file_meta[name] = (m["total"], m["sha"], m["n"])
                         except (OSError, ValueError, KeyError):
                             pass
+            # Resume incomplete transfers: activity timestamp in the
+            # past makes sack_loop request the missing chunks.
+            for name in self.file_meta:
+                self.file_activity.setdefault(name, 0.0)
+
+    def handle_file_body(self, sender, body):
+        # FILE <name> <total> <sha256> <nchunks>  /  CHUNK <name> <i> <n>\n<base64>
+        self.ensure_file_subsystem()
         try:
             if body.startswith("FILE "):
                 parts = body.split()
@@ -640,7 +659,8 @@ class Client:
                     # Idle timeout scaled to the observed chunk gap, so
                     # a slow-but-healthy paced transfer does not trigger
                     # a spurious SACK.
-                    timeout = min(120.0, max(20.0, 8 * self.file_gap.get(name, 0)))
+                    rto = self.rtt_est + 4 * self.rtt_var
+                    timeout = min(120.0, max(20.0, 8 * self.file_gap.get(name, 0), 4 * rto))
                     if now - self.file_activity.get(name, 0) < timeout:
                         continue
                     if now - self.file_sack_sent.get(name, 0) < timeout:
@@ -774,6 +794,10 @@ class Client:
                 else:
                     self.cwnd += 1.0 / self.cwnd  # linear, ~+1 per RTT
                 self.cwnd = min(self.CWND_MAX, self.cwnd)
+                if time.monotonic() - self._cc_saved_t > 10:
+                    self._cc_saved_t = time.monotonic()
+                    with self.state_lock:
+                        self.save_state()
             return
         m = SEQ_RE.match(text)
         if m:
