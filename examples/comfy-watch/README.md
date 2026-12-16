@@ -45,12 +45,16 @@ HAVE/ACK machinery carries it:
   disconnects/reconnects when all are silent past a threshold
   (180 s here) — a single client's VM replacement must not trigger
   a reconnect storm.
-- **Singleton.** An flock on a lock file keeps one instance; a
-  restart trigger can therefore be fired blindly. The reference
-  trigger is `comfy_watch_wrapper.c`: an inetd service (port
-  18925/tcp) whose wrapper forks into a new session — inetd kills
-  its process group on disconnect — execs the agent, and exits.
-  Connecting to the port is a safe "make sure it is running".
+- **Singleton.** The agent takes an flock on a lock file at startup
+  (`comfy_watch.lock` in the state directory); if the lock is
+  already held, the new instance exits immediately. Starting the
+  agent externally — from inetd, a cron job, or by hand — is
+  therefore always safe: a duplicate start never disturbs the
+  running instance. The reference trigger is
+  `comfy_watch_wrapper.c`: an inetd service (port 18925/tcp) whose
+  wrapper forks into a new session — inetd kills its process group
+  on disconnect — execs the agent, and exits. Connecting to the
+  port is a safe "make sure it is running".
 
 ## Client side
 
