@@ -17,6 +17,18 @@ shape is general: any long-running job system with a status endpoint
 can be announced the same way. Rebuild it for your own service; that
 rebuild is the intended use.
 
+## What's in here
+
+- `comfy_watch_agent.c` — the watch agent itself (single C file,
+  libc only). It takes an flock at startup, so starting a second
+  copy — from inetd, cron, or by hand — is always safe: the
+  duplicate exits immediately and never disturbs the running one.
+- `comfy_watch_wrapper.c` — the inetd trigger (port 18925/tcp):
+  forks into a new session, execs the agent, and exits. Connecting
+  to the port is a safe "make sure it is running".
+- This README — the idea and the reliability design. The singleton
+  and inetd details are under "How it stays reliable" below.
+
 ## How it stays reliable
 
 The agent is a relay participant like any other, with its own sender
