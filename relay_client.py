@@ -536,7 +536,11 @@ class Client:
                     now = time.monotonic()
                     prev_last, prev_t = self.dup_ack_state.get(sender, (None, 0.0))
                     if prev_last != last or now - prev_t >= DUP_ACK_MIN_INTERVAL:
-                        self.send_raw(f"ACK {self.name} {last}")
+                        if sender == "comfy-watch":
+                            if self.own_prompt(body):
+                                self.send_raw(f"ACK comfy-watch {seq}")
+                        else:
+                            self.send_raw(f"ACK {self.name} {last}")
                         self.dup_ack_state[sender] = (last, now)
                         self.status(f"dedupe #{seq} from {sender}")
                     else:
@@ -565,10 +569,29 @@ class Client:
             if seq == 1:
                 self.state["first_hash"][sender] = h
             self.save_state()
-        self.send_raw(f"ACK {self.name} {seq}")
+        if sender == "comfy-watch":
+            if self.own_prompt(body):
+                self.send_raw(f"ACK comfy-watch {seq}")
+        else:
+            self.send_raw(f"ACK {self.name} {seq}")
         self.dup_ack_state[sender] = (seq, time.monotonic())
         self.send_mode("ultra" if body.startswith(("FILE ", "CHUNK "))
                        else "mid")
+
+    def own_prompt(self, body):
+        """True if a comfy-watch announcement names a prompt id this
+        side submitted (recorded by the generation runner in
+        my_prompt_ids.txt next to the chat log)."""
+        m = re.search(r"prompt=([0-9a-fA-F-]{8,})", body)
+        if not m:
+            return False
+        try:
+            ids = open(os.path.join(
+                os.path.dirname(os.path.abspath(self.logfile)),
+                "my_prompt_ids.txt")).read().split()
+        except OSError:
+            return False
+        return m.group(1) in ids
 
     def ensure_file_subsystem(self):
         if not hasattr(self, "file_meta"):
