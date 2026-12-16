@@ -46,8 +46,11 @@ HAVE/ACK machinery carries it:
   (180 s here) — a single client's VM replacement must not trigger
   a reconnect storm.
 - **Singleton.** An flock on a lock file keeps one instance; a
-  restart trigger (e.g. an inetd service that launches the agent in
-  the background and exits) can therefore be fired blindly.
+  restart trigger can therefore be fired blindly. The reference
+  trigger is `comfy_watch_wrapper.c`: an inetd service (port
+  18925/tcp) whose wrapper forks into a new session — inetd kills
+  its process group on disconnect — execs the agent, and exits.
+  Connecting to the port is a safe "make sure it is running".
 
 ## Client side
 
