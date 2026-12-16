@@ -66,7 +66,17 @@ HAVE/ACK machinery carries it:
   `comfy_watch_wrapper.c`: an inetd service (port 18925/tcp) whose
   wrapper forks into a new session — inetd kills its process group
   on disconnect — execs the agent, and exits. Connecting to the
-  port is a safe "make sure it is running".
+  port is a safe "make sure it is running". As a backstop, the
+  reference deployment also calls the wrapper from cron every
+  30 minutes — an inetd trigger alone leaves a dead agent dead
+  while nobody connects, and a 30-minute check interval is plenty:
+
+  ```
+  0,30 * * * * nobody /usr/local/bin/comfy_watch_wrapper >/dev/null 2>&1
+  ```
+
+  Run it as the same user as the inetd service (`nobody` here), so
+  the lock file and state files keep one owner.
 
 ## Client side
 
