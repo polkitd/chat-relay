@@ -106,6 +106,11 @@ SEQ_RE = re.compile(r"^#(\d+) ([^:]+): (.*)$")
 FRAME_RE = re.compile(r"^#(\d+) ([A-Za-z0-9_-]+) (\d+)$")
 CTL_LINE_RE = re.compile(r"^(ACK |HAVE |\^WIN |\^STATUS )")
 MAX_FRAME = 1_000_000
+MAX_RECV_BUF = MAX_FRAME + 65536
+MAX_FILE_TOTAL = 256 * 1024 * 1024
+MAX_CHUNKS = 10000
+CHUNK_RAW = 49152
+MAX_SACK_RANGES = 1024
 HELLO_RE = re.compile(r"^HELLO (\S+)(?: (\d+))?$")
 HAVE_RE = re.compile(r"^HAVE (\S+) (\d+)$")
 ACK_RE = re.compile(r"^ACK (?:(\S+) )?(\d+)$")
@@ -157,6 +162,9 @@ def connect_via_proxy(ph, pp, th, tp):
         if not c:
             raise OSError("proxy closed")
         resp += c
+        if len(resp) > 65536:
+            s.close()
+            raise OSError("proxy CONNECT response too large")
     if " 200 " not in resp.split(b"\r\n", 1)[0].decode("ascii", "replace"):
         raise OSError("proxy CONNECT failed")
     enable_tcp_keepalive(s)
@@ -624,6 +632,8 @@ class Client:
                     self._try_assemble(name, "resume")
 
     def _try_assemble(self, name, sender):
+        if name in getattr(self, "_assemble_failed", set()):
+            return False
         meta = self.file_meta.get(name)
         if meta is None:
             return False
@@ -637,15 +647,23 @@ class Client:
             with open(os.path.join(self.files_dir, name), "wb") as f:
                 f.write(blob)
             self.log_peer(f"{sender}: [file received: {name} {total} bytes sha256=ok]")
-        else:
-            self.log_peer(f"{sender}: [file FAILED: {name} size/hash mismatch]")
-        for i in range(n):
-            os.remove(os.path.join(d, f"{i}.bin"))
-        mp = os.path.join(d, "meta.json")
-        if os.path.exists(mp):
-            os.remove(mp)
-        self.file_meta.pop(name, None)
-        return True
+            for i in range(n):
+                os.remove(os.path.join(d, f"{i}.bin"))
+            mp = os.path.join(d, "meta.json")
+            if os.path.exists(mp):
+                os.remove(mp)
+            self.file_meta.pop(name, None)
+            return True
+        # Keep parts/meta on mismatch: they are the SACK recovery
+        # material. Mark failed so we do not reassemble in a loop;
+        # a fresh FILE/CHUNK for this name clears the mark.
+        failed = getattr(self, "_assemble_failed", None)
+        if failed is None:
+            failed = self._assemble_failed = set()
+        if name not in failed:
+            failed.add(name)
+            self.log_peer(f"{sender}: [file FAILED: {name} size/hash mismatch; parts kept]")
+        return False
 
     def handle_file_body(self, sender, body):
         # FILE <name> <total> <sha256> <nchunks>  /  CHUNK <name> <i> <n>\n<base64>
@@ -654,7 +672,14 @@ class Client:
             if body.startswith("FILE "):
                 parts = body.split()
                 name = os.path.basename(parts[1])
+                if name in ("", ".", "..") or len(parts) != 5:
+                    raise ValueError("bad FILE header")
                 total, sha, nchunks = int(parts[2]), parts[3], int(parts[4])
+                if not (0 <= total <= MAX_FILE_TOTAL and 1 <= nchunks <= MAX_CHUNKS
+                        and re.fullmatch(r"[0-9a-fA-F]{64}", sha)
+                        and nchunks == max(1, (total + CHUNK_RAW - 1) // CHUNK_RAW)):
+                    raise ValueError("FILE limits exceeded")
+                getattr(self, "_assemble_failed", set()).discard(name)
                 old = self.file_meta.get(name)
                 if old is not None and old[1] != sha:
                     # Different file under the same name: stale parts
@@ -674,7 +699,15 @@ class Client:
             head, _, b64 = body.partition("\n")
             parts = head.split()
             name = os.path.basename(parts[1])
-            idx = int(parts[2])
+            if name in ("", ".", "..") or len(parts) < 4:
+                raise ValueError("bad CHUNK header")
+            idx = int(parts[2]); n_decl = int(parts[3])
+            meta = self.file_meta.get(name)
+            if meta is None or n_decl != meta[2] or not (0 <= idx < meta[2]):
+                raise ValueError("CHUNK index out of range")
+            if len(b64) > 200_000:
+                raise ValueError("CHUNK body too large")
+            getattr(self, "_assemble_failed", set()).discard(name)
             try:
                 data = base64.b64decode("".join(b64.split()))
             except Exception:
@@ -686,7 +719,10 @@ class Client:
                 return
             if len(parts) > 5 and parts[5] == "gz":
                 try:
-                    data = zlib.decompress(data)
+                    dobj = zlib.decompressobj()
+                    data = dobj.decompress(data, CHUNK_RAW + 1)
+                    if len(data) > CHUNK_RAW or dobj.unconsumed_tail:
+                        raise ValueError("gunzip output too large")
                 except Exception:
                     self._drop_part(name, idx)
                     self.file_activity[name] = time.monotonic() - 25
@@ -700,6 +736,8 @@ class Client:
                     self.file_activity[name] = time.monotonic() - 25
                     self.status(f"chunk crc mismatch {name} #{idx}; awaiting SACK resend")
                     return
+            if len(data) > CHUNK_RAW:
+                raise ValueError("CHUNK data too large")
             d = os.path.join(self.parts_dir, name)
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, f"{idx}.bin"), "wb") as f:
@@ -787,14 +825,30 @@ class Client:
         # SACK <name> <ranges>: resend only the missing chunks, paced.
         try:
             parts = body.split()
+            if len(parts) != 3:
+                raise ValueError("bad SACK")
             name = os.path.basename(parts[1])
-            missing = []
-            for part in parts[2].split(","):
+            if name in ("", ".", ".."):
+                raise ValueError("bad SACK name")
+            range_parts = parts[2].split(",")
+            if len(range_parts) > MAX_SACK_RANGES:
+                raise ValueError("too many SACK ranges")
+            missing_set = set()
+            for part in range_parts:
                 if "-" in part:
-                    a, b = part.split("-")
-                    missing += list(range(int(a), int(b) + 1))
+                    a_s, b_s = part.split("-", 1)
+                    a, b = int(a_s), int(b_s)
+                    if a < 0 or b < a or b - a >= MAX_CHUNKS:
+                        raise ValueError("SACK range out of bounds")
+                    missing_set.update(range(a, b + 1))
                 else:
-                    missing.append(int(part))
+                    v = int(part)
+                    if v < 0:
+                        raise ValueError("SACK index negative")
+                    missing_set.add(v)
+                if len(missing_set) > MAX_CHUNKS:
+                    raise ValueError("too many SACK chunks")
+            missing = sorted(missing_set)
             base = os.path.dirname(os.path.abspath(self.logfile))
             registry = {}
             rp = os.path.join(base, "sent_files.json")
@@ -805,7 +859,12 @@ class Client:
                 self.log_peer(f"{sender}: [SACK {name}: original not found]")
                 return
             data = open(path, "rb").read()
+            if len(data) > MAX_FILE_TOTAL:
+                raise ValueError("original too large")
             n = (len(data) + 49151) // 49152
+            missing = [i for i in missing if i < n]
+            if not missing:
+                return
             if name in self._sack_resending:
                 self.log_peer(f"{sender}: [SACK {name}: resend already in flight, ignored]")
                 return
@@ -974,17 +1033,58 @@ class Client:
 
     def recv_loop(self):
         buf = b""
+        frame_since = None      # when the incomplete frame last grew
+        frame_key = None        # its header line
+        frame_progress = -1     # body bytes collected at frame_since
+
+        def note_frame_progress(head, progress):
+            nonlocal frame_since, frame_key, frame_progress
+            if head != frame_key or progress != frame_progress:
+                frame_key = head
+                frame_progress = progress
+                frame_since = time.monotonic()
         while True:
             try:
                 data = self.sock.recv(4096)
             except socket.timeout:
                 if time.monotonic() - self.last_send >= KEEPALIVE_IDLE:
                     self.send_keepalive()
+                # A multi-line frame (e.g. CHUNK) whose body was
+                # corrupted/split by the line-forwarding server never
+                # completes, and waiting for it stalls every later
+                # message and its ACK (2026-12-13 stall). If the
+                # incomplete frame's body makes no progress for
+                # FRAME_STALL_TIMEOUT, drop the frame header and resync
+                # on the following lines instead of waiting forever.
+                # Progress is body bytes collected (see
+                # note_frame_progress), not raw recv activity:
+                # interleaved control lines must not mask a stalled
+                # CHUNK body, and a slow-but-growing body must not be
+                # dropped.
+                if (buf and frame_since is not None
+                        and time.monotonic() - frame_since >= FRAME_STALL_TIMEOUT):
+                    first, _, rest = buf.partition(b"\n")
+                    head = first.decode("utf-8", "replace").rstrip("\r")
+                    if FRAME_RE.match(head):
+                        self.status(f"frame stall resync: dropped {head!r} "
+                                    f"with {len(rest)} body bytes buffered")
+                        buf = rest
+                        frame_since = None
+                        frame_key = None
+                        frame_progress = -1
                 continue
             if not data:
                 raise OSError("peer closed")
             self.last_recv = time.monotonic()
             buf += data
+            if len(buf) > MAX_RECV_BUF:
+                self.status(f"recv buffer overflow ({len(buf)} bytes); resync")
+                # Keep only from the last plausible frame/line start.
+                cut = buf.rfind(b"\n#")
+                buf = buf[cut + 1:] if cut >= 0 else b""
+                frame_since = None
+                frame_key = None
+                frame_progress = -1
             while b"\n" in buf:
                 first, rest = buf.split(b"\n", 1)
                 head = first.decode("utf-8", "replace").rstrip("\r")
@@ -992,6 +1092,7 @@ class Client:
                 if m and int(m.group(3)) <= MAX_FRAME:
                     length = int(m.group(3))
                     if len(rest) < 6 and b"CHUNK ".startswith(rest):
+                        note_frame_progress(head, len(rest))
                         break  # cannot tell yet whether this is a CHUNK frame
                     if rest.startswith(b"CHUNK "):
                         # Line-oriented collection for CHUNK frames: the
@@ -1024,9 +1125,13 @@ class Client:
                                 complete = True
                                 break
                         if not complete:
+                            note_frame_progress(head, collected)
                             break  # wait for more body lines
                         body = "\n".join(lines)
                         buf = scan
+                        frame_since = None
+                        frame_key = None
+                        frame_progress = -1
                         try:
                             self.handle_seq(int(m.group(1)), m.group(2), body)
                         except OSError:
@@ -1035,7 +1140,11 @@ class Client:
                             self.status_traceback("frame handler error")
                         continue
                     if len(rest) < length + 1:
+                        note_frame_progress(head, len(rest))
                         break  # wait for the full body
+                    frame_since = None
+                    frame_key = None
+                    frame_progress = -1
                     body = rest[:length].decode("utf-8", "replace")
                     buf = rest[length + 1:]
                     try:
@@ -1062,6 +1171,8 @@ class Client:
                 self.status_traceback("outbox error")
 
     def _outbox_once(self):
+            if not self.connected.is_set():
+                return  # do not consume/seq-allocate while disconnected
             self._outbox_dir_once()
             try:
                 size = os.path.getsize(self.outbox)
@@ -1144,19 +1255,30 @@ class Client:
                 os.remove(path)
                 self.request_status()
                 continue
-            with self.state_lock:
-                seq = self.state["next_send_seq"]
-                self.state["next_send_seq"] = seq + 1
-                self.state["history"][seq] = body
-                while len(self.state["history"]) > HISTORY_CAP:
-                    del self.state["history"][min(self.state["history"])]
-                self.save_state()
+            seq_path = path + ".seq"
+            try:
+                seq = int(open(seq_path).read().strip())
+            except (OSError, ValueError):
+                with self.state_lock:
+                    seq = self.state["next_send_seq"]
+                    self.state["next_send_seq"] = seq + 1
+                    self.state["history"][seq] = body
+                    while len(self.state["history"]) > HISTORY_CAP:
+                        del self.state["history"][min(self.state["history"])]
+                    self.save_state()
+                with open(seq_path, "w") as f:
+                    f.write(str(seq))
+            if not self.connected.is_set():
+                continue  # keep file+seq for retry; peer dedupes by seq
+            try:
+                self.send_message(seq, body)
+            except OSError:
+                continue  # keep file+seq; do not delete before send
             os.remove(path)
-            if self.connected.is_set():
-                try:
-                    self.send_message(seq, body)
-                except OSError:
-                    pass
+            try:
+                os.remove(seq_path)
+            except OSError:
+                pass
 
     def heartbeat_loop(self):
         while True:
