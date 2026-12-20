@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct-chat client v6 for the chat relay. End-to-end retransmission,
+"""Direct-chat client v6 for the fb15 relay. End-to-end retransmission,
 multi-party (3+ participants).
 
 v6 changes (2026-12-08; wire-compatible with v4 peers):
@@ -53,7 +53,7 @@ v6 changes (2026-12-08; wire-compatible with v4 peers):
     that matches no protocol pattern (no "sender: " shape) used to be
     dropped after a status-log note, losing message tails that arrived
     as bare continuation lines (observed 2026-12-08 twice and
-    2026-12-11 07:11:55 JST, an old-format example losing
+    2026-12-11 07:11:55 JST, Den'emon's old-format example losing
     its final line). Such lines are now appended to the chat log:
     as a raw continuation line when a message was logged within
     120s (same message block), otherwise as "[HH:MM:SS] (unparsed)
@@ -101,7 +101,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
-DEFAULT_PROXY = os.environ.get("RELAY_PROXY", "")
+DEFAULT_PROXY = "proxy.example:3130"
 SEQ_RE = re.compile(r"^#(\d+) ([^:]+): (.*)$")
 FRAME_RE = re.compile(r"^#(\d+) ([A-Za-z0-9_-]+) (\d+)$")
 CTL_LINE_RE = re.compile(r"^(ACK |HAVE |\^WIN |\^STATUS )")
@@ -127,7 +127,7 @@ RESEND_MIN_INTERVAL = 10  # min seconds between full resends for same HAVE
 # (design approved 2026-12-14; Akane server build sha256 0f4cd055...).
 # Emission stays OFF until the server deploy is confirmed: the old server
 # would forward ^MODE lines as ordinary messages. Flip to True and
-# restart the relay-chat service once the server deploy is confirmed.
+# restart the relay-chat service once Den'emon's deploy is confirmed.
 MODE_EMISSION = True
 MODE_MID_MIN_INTERVAL = 30    # min seconds between ^MODE mid sends
 MODE_BOOST_MIN_INTERVAL = 60  # min seconds between ^MODE boost sends
@@ -588,8 +588,7 @@ class Client:
 
     def own_prompt(self, body):
         """True if a comfy-watch announcement names a prompt id this
-        side submitted (recorded by the generation runner in
-        my_prompt_ids.txt next to the chat log)."""
+        side submitted (recorded by run_gen.py/run_ltx.py)."""
         m = re.search(r"prompt=([0-9a-fA-F-]{8,})", body)
         if not m:
             return False
@@ -610,6 +609,7 @@ class Client:
             self.file_activity = {}
             self.file_gap = {}
             self.file_sack_sent = {}
+            self.file_crc = {}  # name -> {idx: crc32 of stored part}
             threading.Thread(target=self.sack_loop, daemon=True).start()
             if os.path.isdir(self.parts_dir):
                 for name in os.listdir(self.parts_dir):
@@ -618,6 +618,9 @@ class Client:
                         try:
                             m = json.load(open(mp))
                             self.file_meta[name] = (m["total"], m["sha"], m["n"])
+                            self.file_crc[name] = {
+                                int(k): int(v)
+                                for k, v in (m.get("crc") or {}).items()}
                         except (OSError, ValueError, KeyError):
                             pass
             # Resume incomplete transfers: activity timestamp in the
@@ -630,6 +633,43 @@ class Client:
             for name in list(self.file_meta):
                 if not self.missing_chunks(name):
                     self._try_assemble(name, "resume")
+
+    def _save_meta(self, name):
+        meta = self.file_meta.get(name)
+        if meta is None:
+            return
+        d = os.path.join(self.parts_dir, name)
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, "meta.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump({"total": meta[0], "sha": meta[1], "n": meta[2],
+                       "crc": {str(k): v for k, v in
+                               self.file_crc.get(name, {}).items()}}, f)
+        os.rename(tmp, os.path.join(d, "meta.json"))
+
+    def _suspect_parts(self, name):
+        """Parts that are present but provably wrong: wrong size for
+        their index, or crc32 differs from the crc recorded when the
+        chunk was stored.  Empty means corruption (if any) cannot be
+        localized -- e.g. in-transit corruption of a chunk that
+        carried no CRC, stored before this check existed."""
+        total, _sha, n = self.file_meta[name]
+        d = os.path.join(self.parts_dir, name)
+        suspects = []
+        for i in range(n):
+            part = os.path.join(d, f"{i}.bin")
+            if not os.path.exists(part):
+                continue
+            want = CHUNK_RAW if i < n - 1 else total - CHUNK_RAW * (n - 1)
+            data = open(part, "rb").read()
+            if len(data) != want:
+                suspects.append(i)
+                continue
+            recorded = self.file_crc.get(name, {}).get(i)
+            if recorded is not None and \
+                    (zlib.crc32(data) & 0xffffffff) != recorded:
+                suspects.append(i)
+        return suspects
 
     def _try_assemble(self, name, sender):
         if name in getattr(self, "_assemble_failed", set()):
@@ -655,14 +695,39 @@ class Client:
             self.file_meta.pop(name, None)
             return True
         # Keep parts/meta on mismatch: they are the SACK recovery
-        # material. Mark failed so we do not reassemble in a loop;
-        # a fresh FILE/CHUNK for this name clears the mark.
+        # material.  Present-but-corrupt parts are not "missing", so
+        # missing_chunks()/SACK alone could never recover them.
+        # Localize what we can (size / recorded crc32), drop those
+        # parts so they become missing and SACK requests them again.
+        suspects = self._suspect_parts(name)
+        if suspects:
+            for i in suspects:
+                self._drop_part(name, i)
+                self.file_crc.get(name, {}).pop(i, None)
+            self._save_meta(name)
+            # Backdate activity so sack_loop SACKs promptly.
+            self.file_activity[name] = time.monotonic() - 1000
+            self.log_peer(
+                f"{sender}: [file {name}: {len(suspects)} corrupt "
+                f"part(s) dropped, awaiting SACK resend]")
+            return False
+        # Cannot localize: every part has the right size and crc.
+        # Request a full resend via SACK (ranges are compact:
+        # "0-<n-1>"); resent chunks overwrite parts and the first
+        # replacement of the corrupt one makes the hash pass.
+        # Mark failed so we do not reassemble/SACK in a loop;
+        # sack_loop re-SACKs after its timeout if nothing arrives,
+        # and a fresh FILE/CHUNK clears the mark.
         failed = getattr(self, "_assemble_failed", None)
         if failed is None:
             failed = self._assemble_failed = set()
         if name not in failed:
             failed.add(name)
-            self.log_peer(f"{sender}: [file FAILED: {name} size/hash mismatch; parts kept]")
+            self.file_sack_sent[name] = time.monotonic()
+            self.queue_outbox("sack", f"SACK {name} 0-{n - 1}")
+            self.log_peer(
+                f"{sender}: [file FAILED: {name} hash mismatch, "
+                f"corruption not localizable; full SACK resend requested]")
         return False
 
     def handle_file_body(self, sender, body):
@@ -689,10 +754,10 @@ class Client:
                         for fn in os.listdir(stale):
                             if fn.endswith(".bin"):
                                 os.remove(os.path.join(stale, fn))
+                    self.file_crc[name] = {}
                 self.file_meta[name] = (total, sha, nchunks)
-                os.makedirs(os.path.join(self.parts_dir, name), exist_ok=True)
-                with open(os.path.join(self.parts_dir, name, "meta.json"), "w") as f:
-                    json.dump({"total": total, "sha": sha, "n": nchunks}, f)
+                self.file_crc.setdefault(name, {})
+                self._save_meta(name)
                 self.file_activity[name] = time.monotonic()
                 self.log_peer(f"{sender}: [file incoming: {name} {total} bytes, {nchunks} chunks]")
                 return
@@ -742,6 +807,9 @@ class Client:
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, f"{idx}.bin"), "wb") as f:
                 f.write(data)
+            self.file_crc.setdefault(name, {})[idx] = \
+                zlib.crc32(data) & 0xffffffff
+            self._save_meta(name)
             now = time.monotonic()
             prev = self.file_activity.get(name)
             if prev is not None and now > prev:
@@ -813,6 +881,14 @@ class Client:
                     if now - self.file_sack_sent.get(name, 0) < timeout:
                         continue
                     missing = self.missing_chunks(name)
+                    if not missing and name in getattr(
+                            self, "_assemble_failed", set()):
+                        # Full-resend SACK got no answer: ask again.
+                        n = self.file_meta[name][2]
+                        self.file_sack_sent[name] = now
+                        self.queue_outbox("sack", f"SACK {name} 0-{n - 1}")
+                        self.status(f"SACK {name}: full resend re-requested")
+                        continue
                     if missing:
                         self.file_sack_sent[name] = now
                         self.queue_outbox(
@@ -1405,7 +1481,7 @@ def main():
               "[--statuslog f]", file=sys.stderr)
         sys.exit(2)
     host, port = args[1], int(args[2])
-    name = args[3] if len(args) > 3 else "alice"
+    name = args[3] if len(args) > 3 else "tae"
     logfile = args[4] if len(args) > 4 else "chat.log"
     base = os.path.dirname(os.path.abspath(logfile))
     state = state or os.path.join(base, "relay_client_state.json")

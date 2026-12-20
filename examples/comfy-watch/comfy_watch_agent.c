@@ -1,15 +1,16 @@
 /* comfy_watch_agent.c - watch ComfyUI nodes, announce job completion
  * on the chat relay.
  *
- * Runs on a persistent host (the relay host), so monitoring survives client VM
+ * Runs on fb15 (persistent host), so monitoring survives client VM
  * replacements.  Polls each node's /queue; when a node transitions
  * from busy (running or pending > 0) to idle, sends one line to the
- * relay:  "comfy-watch: Completed: <node> prompt=<id> files=<names>"
+ * relay:  "comfy-watch: <node> idle (was busy <N>s)"
  * Anyone watching the relay sees generation completion.
  *
  * Usage: comfy_watch_agent [relay_host] [relay_port] [poll_s] [node...]
- *   defaults: 127.0.0.1 18923 30 127.0.0.1:8188
- *   pass every ComfyUI node to watch as host:port arguments
+ *   defaults: 127.0.0.1 18923 30
+ *             192.0.2.20:8188 192.0.2.21:8188
+ *             192.0.2.8:8188   192.0.2.55:8188
  * No dependencies beyond libc.  HTTP is a plain GET; the /queue JSON
  * is scanned for "queue_running" / "queue_pending" array emptiness
  * by counting prompt ids, which is enough for busy/idle.
@@ -52,33 +53,34 @@ static time_t last_heartbeat = 0;  /* last HAVE heard from either client */
 #define TIMER_RESEND_MAX_AGE 3600  /* timer resend stops after 1h;
                                       HAVE/HELLO resend still works */
 
-static void atomic_write(const char *name, const char *data) {
+static int atomic_write(const char *name, const char *data) {
     char path[512], tmp[512];
     snprintf(path, sizeof(path), "%s/%s", state_dir, name);
     snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", state_dir, name);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return;
+    if (fd < 0) return -1;
     size_t len = strlen(data), off = 0;
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
-        if (w <= 0) { close(fd); unlink(tmp); return; }
+        if (w <= 0) { if(errno==EINTR) continue; close(fd); unlink(tmp); return -1; }
         off += (size_t)w;
     }
-    fsync(fd);
-    close(fd);
-    if (rename(tmp, path) == 0) {
-        int dfd = open(state_dir, O_RDONLY);
-        if (dfd >= 0) { fsync(dfd); close(dfd); }
-    }
+    if (fsync(fd) != 0) { close(fd); unlink(tmp); return -1; }
+    if (close(fd) != 0) { unlink(tmp); return -1; }
+    if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    int dfd = open(state_dir, O_RDONLY);
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd); close(dfd);
+    return rc == 0 ? 0 : -1;
 }
 
-static void persist_seq(void) {
+static int persist_seq(void) {
     char buf[64];
     snprintf(buf, sizeof(buf), "%ld\n", next_seq);
-    atomic_write("comfy_watch.seq", buf);
+    return atomic_write("comfy_watch.seq", buf);
 }
 
-static void persist_ring(void) {
+static int persist_ring(void) {
     static char buf[RING * 1100];
     size_t used = 0;
     buf[0] = '\0';
@@ -90,7 +92,7 @@ static void persist_ring(void) {
         if (n < 0 || (size_t)n >= sizeof(buf) - used) break;
         used += (size_t)n;
     }
-    atomic_write("comfy_watch.ring", buf);
+    return atomic_write("comfy_watch.ring", buf);
 }
 
 static void load_state(void) {
@@ -214,13 +216,38 @@ static void resend_unacked(long except_seq) {
     }
 }
 
+/* Gap-fill resend (2026-12-20): a peer whose HAVE floor fell more
+ * than RING behind (e.g. floor 849 while seq reached 2039) can
+ * never advance if resend starts at the ring floor: the seqs
+ * between its floor and the ring were evicted, so its contiguous
+ * floor stalls forever even though newer announcements arrive.
+ * Synthesize the same tombstone dummy used for owner-ACKed
+ * announcements for every missing seq, in ascending order, so the
+ * receiver's floor walks up to the ring contents.  Bounded to
+ * RESEND_MAX_LINES lines per resend; the receiver's floor advances
+ * by that many, its next HAVE carries the new floor, and the
+ * following resend continues where this one stopped (the same-floor
+ * 60s rate limit in handle_relay_line does not block a floor that
+ * moved).  Holes inside the ring range (evicted/corrupt slot) get
+ * a dummy too, for the same reason. */
+#define RESEND_MAX_LINES 500
 static void resend_after(long after) {
-    long lo = after + 1;
-    if (lo < ring_floor_seq()) lo = ring_floor_seq();
-    for (long seq = lo; seq < next_seq; seq++) {
+    if (after < 0) after = 0;
+    if (after >= next_seq - 1) return;  /* up to date (or future) */
+    int sent = 0;
+    for (long seq = after + 1; seq < next_seq && sent < RESEND_MAX_LINES;
+         seq++) {
         int slot = (int)(seq % RING);
-        if (ring_seq[slot] == seq)
+        if (seq >= ring_floor_seq() && ring_seq[slot] == seq) {
             relay_raw(ring[slot], (int)strlen(ring[slot]));
+        } else {
+            char dummy[128];
+            int n = snprintf(dummy, sizeof(dummy),
+                             "#%ld comfy-watch: Already sent to the "
+                             "job owner.\n", seq);
+            relay_raw(dummy, n);
+        }
+        sent++;
     }
 }
 
@@ -229,7 +256,7 @@ static void resend_after(long after) {
  * Long lines (CHUNK bodies) are discarded up to their newline
  * instead of filling the buffer and looking like a disconnect.
  * ACK is accepted only in the addressed form "ACK comfy-watch
- * <seq>": a plain client ACK ("ACK alice <seq>") names its sender
+ * <seq>": a plain client ACK ("ACK akane <seq>") names its sender
  * and its seq belongs to that sender's space, so accepting it
  * would dummy-out announcements nobody has received yet. */
 static void handle_relay_line(char *start) {
@@ -250,12 +277,25 @@ static void handle_relay_line(char *start) {
         }
     } else if (sscanf(start, "HAVE comfy-watch %ld", &n) == 1) {
         last_heartbeat = time(NULL);
-        resend_after(n);  /* includes dummies above the HAVE floor */
+        /* Resend policy (Den'emon, 2026-12-17): same HAVE floor
+         * resends at most once per 60s, else a stalled floor
+         * replays the whole ring on every 30s keepalive. */
+        static long last_have_floor = -1;
+        static time_t last_have_resend = 0;
+        time_t now = time(NULL);
+        if (n != last_have_floor || now - last_have_resend >= 60) {
+            last_have_floor = n;
+            last_have_resend = now;
+            resend_after(n);  /* includes dummies above the HAVE floor */
+        }
     } else if (strncmp(start, "HAVE ", 5) == 0) {
         last_heartbeat = time(NULL);  /* either client's keepalive */
     } else if (strncmp(start, "HELLO ", 6) == 0) {
+        /* No resend on HELLO (Den'emon, 2026-12-17): a reconnecting
+         * client sends its HAVE floor right after HELLO, and that
+         * HAVE drives the resend. Full-ring replay on every HELLO
+         * flooded both sides with dummies. */
         last_heartbeat = time(NULL);
-        resend_after(0);
     }
 }
 
@@ -334,8 +374,13 @@ static int http_get(const char *host, int port, const char *path,
     while (used < cap - 1 &&
            (r = recv(fd, buf + used, cap - 1 - used, 0)) > 0)
         used += (size_t)r;
+    int truncated = (used == cap - 1);
     close(fd);
     buf[used] = '\0';
+    /* P0: require HTTP 200; 404/500/proxy error is unknown, not idle */
+    int status = 0;
+    if (sscanf(buf, "HTTP/%*s %d", &status) != 1 || status != 200) return -1;
+    if (truncated) return -1; /* incomplete body: do not guess */
     return (int)used;
 }
 
@@ -367,20 +412,70 @@ static void history_filenames(const char *host, int port, const char *id,
     }
 }
 
+/* Seen prompt-id ring per node (Den'emon, 2026-12-17): remembering
+ * only the running id loses jobs when two finish inside one poll
+ * interval. Remember every id seen in /queue (running + pending)
+ * in a ring; an id that disappears from /queue is announced via
+ * /history, so no completion is overwritten. */
+#define SEEN_RING 64
+static char seen_ids[MAX_NODES][SEEN_RING][128];
+static int seen_head[MAX_NODES];
+static char queue_ids[SEEN_RING][128];
+static int nqueue_ids;
+
+static int is_uuid_at(const char *p) {
+    for (int i = 0; i < 36; i++) {
+        char c = p[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return 0;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                     (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+static void collect_queue_ids(const char *buf) {
+    nqueue_ids = 0;
+    for (const char *p = buf; *p && nqueue_ids < SEEN_RING; p++) {
+        if (!is_uuid_at(p)) continue;
+        char id[128];
+        memcpy(id, p, 36); id[36] = '\0';
+        int dup = 0;
+        for (int i = 0; i < nqueue_ids; i++)
+            if (strcmp(queue_ids[i], id) == 0) dup = 1;
+        if (!dup) snprintf(queue_ids[nqueue_ids++], 128, "%s", id);
+        p += 35;
+    }
+}
+
+static int id_in_queue(const char *id) {
+    for (int i = 0; i < nqueue_ids; i++)
+        if (strcmp(queue_ids[i], id) == 0) return 1;
+    return 0;
+}
+
+static int id_seen(int node, const char *id) {
+    for (int i = 0; i < SEEN_RING; i++)
+        if (strcmp(seen_ids[node][i], id) == 0) return 1;
+    return 0;
+}
+
 /* GET /queue from a node; return 1 busy, 0 idle, -1 unreachable.
  * On busy, id_out receives the running prompt id if present. */
 static int node_busy(const char *host, int port, char *id_out, size_t cap) {
     static char buf[BUF];
     if (http_get(host, port, "/queue", buf, sizeof(buf)) < 0) return -1;
     extract_prompt_id(buf, id_out, cap);
+    collect_queue_ids(buf);
     /* Busy iff either array holds an entry: look for the first '['
      * after each key and check the next non-space char. */
     const char *keys[] = {"queue_running", "queue_pending"};
     for (int i = 0; i < 2; i++) {
         const char *p = strstr(buf, keys[i]);
-        if (!p) continue;
+        if (!p) return -1; /* P0: missing key = unknown, not idle */
         p = strchr(p, '[');
-        if (!p) continue;
+        if (!p) return -1;
         p++;
         while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
         if (*p != ']' && *p != '\0') return 1;
@@ -389,7 +484,7 @@ static int node_busy(const char *host, int port, char *id_out, size_t cap) {
 }
 
 /* Node state, persisted in comfy_watch.nodes so a restart (agent or
- * host, ~40s) does not lose a busy->idle transition that happens
+ * fb15, ~40s) does not lose a busy->idle transition that happens
  * while the agent is down: on restart a node recorded busy and now
  * idle still gets its completion announcement. */
 static const char *node_names[MAX_NODES];
@@ -398,7 +493,7 @@ static int node_state[MAX_NODES];      /* -1 unknown 0 idle 1 busy 2 unreachable
 static time_t node_busy_since[MAX_NODES];  /* 0 = not in a job */
 static char node_prompt[MAX_NODES][128];
 
-static void persist_nodes(void) {
+static int persist_nodes(void) {
     static char buf[MAX_NODES * 320];
     size_t used = 0;
     buf[0] = '\0';
@@ -410,7 +505,7 @@ static void persist_nodes(void) {
         if (n < 0 || (size_t)n >= sizeof(buf) - used) break;
         used += (size_t)n;
     }
-    atomic_write("comfy_watch.nodes", buf);
+    return atomic_write("comfy_watch.nodes", buf);
 }
 
 static void load_nodes(void) {
@@ -458,6 +553,38 @@ static void announce_finished(int i, const char *host, int port) {
     node_busy_since[i] = 0;
 }
 
+static void announce_completed_id(int i, const char *host, int port,
+                                  const char *id) {
+    char files[512], line[512];
+    history_filenames(host, port, id, files, sizeof(files));
+    snprintf(line, sizeof(line),
+             "Completed: %.100s prompt=%.100s files=%.200s",
+             node_names[i], id, files[0] ? files : "?");
+    relay_send(line, 1);
+}
+
+/* After a successful /queue poll: announce seen ids that vanished,
+ * then add current queue ids to the ring. */
+static void seen_ring_update(int i, const char *host, int port) {
+    for (int k = 0; k < SEEN_RING; k++) {
+        char *id = seen_ids[i][k];
+        if (!id[0] || id_in_queue(id)) continue;
+        char done[128];
+        snprintf(done, sizeof(done), "%s", id);
+        id[0] = '\0';
+        if (strcmp(done, node_prompt[i]) == 0) {
+            announce_finished(i, host, port);
+        } else {
+            announce_completed_id(i, host, port, done);
+        }
+    }
+    for (int k = 0; k < nqueue_ids; k++) {
+        if (id_seen(i, queue_ids[k])) continue;
+        snprintf(seen_ids[i][seen_head[i]], 128, "%s", queue_ids[k]);
+        seen_head[i] = (seen_head[i] + 1) % SEEN_RING;
+    }
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     const char *env_dir = getenv("COMFY_WATCH_STATE_DIR");
@@ -470,7 +597,10 @@ int main(int argc, char **argv) {
     for (int i = 4; i < argc && nnodes < MAX_NODES; i++)
         node_names[nnodes++] = argv[i];
     if (nnodes == 0) {
-        node_names[nnodes++] = "127.0.0.1:8188";
+        node_names[nnodes++] = "192.0.2.20:8188";
+        node_names[nnodes++] = "192.0.2.21:8188";
+        node_names[nnodes++] = "192.0.2.8:8188";
+        node_names[nnodes++] = "192.0.2.55:8188";
     }
     for (int i = 0; i < nnodes; i++) {
         node_state[i] = -1; node_busy_since[i] = 0; node_prompt[i][0] = '\0';
@@ -511,6 +641,7 @@ int main(int argc, char **argv) {
                 char cur_id[128] = "";
                 int b = node_busy(host, port, cur_id, sizeof(cur_id));
                 now = time(NULL);
+                if (b >= 0) seen_ring_update(i, host, port);
                 if (b == 1) {
                     if (node_state[i] == 1 || node_state[i] == 2) {
                         if (node_busy_since[i] && cur_id[0] &&

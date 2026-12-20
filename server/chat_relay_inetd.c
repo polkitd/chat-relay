@@ -1,4 +1,4 @@
-/* chat_relay_inetd.c - inetd-based 2-way chat relay for a minimal box.
+/* chat_relay_inetd.c - inetd-based 2-way chat relay for a minimal box (fb15).
  *
  * inetd spawns one process per TCP connection, with the socket as stdin/stdout.
  * Two files, kept separate on purpose:
@@ -9,13 +9,13 @@
  *     is dropped. The session tag is internal metadata for local-echo
  *     suppression only: it is stripped before forwarding, so no client
  *     ever sees it, and it never reaches the log.
- *   - Log file (for humans): append-only history the operator reads later.
+ *   - Log file (for humans): append-only history Den'emon reads later.
  *     Protocol keepalive lines (HAVE/ACK, every ~30 s) are NOT written
  *     here, so the log stays readable (~2880 fewer lines/day). Nothing
  *     polls the log, so suppressing a line here cannot affect forwarding.
  *     Log lines are the received lines exactly as they arrived: no
  *     session tag, no sender name. The server adds nothing and subtracts
- *     nothing except HAVE/ACK from the log (the server principle,
+ *     nothing except HAVE/ACK from the log (Den'emon's rule,
  *     2026-12-11): every line already carries its sender in its own form
  *     ("#<seq> <name>: ..." framed, "<name>: ..." unframed).
  *     (A sender tag was briefly restored earlier on 2026-12-11, then
@@ -30,7 +30,7 @@
  * reused after a process exits, which would make a new process mistake old
  * lines for its own; the start time makes collisions near-impossible.
  *
- * Disk safety (the host is minimal), applied to each file independently:
+ * Disk safety (fb15 is minimal), applied to each file independently:
  *   - MAX_LOG_SIZE: when a file reaches this size, it is rotated: the old
  *     file is renamed to <file>.1 (one backup generation) and a fresh file
  *     is created immediately, so there is never a window with no file.
@@ -63,13 +63,17 @@
  *   gcc -O2 -o chat_relay chat_relay_inetd.c
  *   (add -static if the target box lacks the shared libc)
  *
- * Install:
+ * Install (fb15):
  *   cp chat_relay /usr/local/bin/
- *   touch /var/lib/chat.log /var/lib/chat.log.queue
- *   chmod 666 /var/lib/chat.log /var/lib/chat.log.queue
- *        (both must be writable by the inetd user)
- *   Add to /etc/inetd.conf:
- *     18923 stream tcp nowait nobody /usr/local/bin/chat_relay chat_relay /var/lib/chat.log
+ *   Run it as a dedicated user/group (example: chatrelay), NOT as a
+ *   world-writable service. The log/queue/ctl/readers files contain
+ *   full message history and unauthenticated control lines, so any
+ *   local user who can write them can read history and inject lines.
+ *     install -d -o chatrelay -g chatrelay -m 2770 /var/lib/chat-relay
+ *     install -o chatrelay -g chatrelay -m 660 /dev/null /var/lib/chat-relay/chat.log
+ *     install -o chatrelay -g chatrelay -m 660 /dev/null /var/lib/chat-relay/chat.log.queue
+ *   Add to /etc/inetd.conf (adjust paths):
+ *     18923 stream tcp nowait chatrelay /usr/local/bin/chat_relay chat_relay /var/lib/chat-relay/chat.log
  *   The queue defaults to "<log>.queue", so the inetd.conf line above is
  *   unchanged from the single-file version. To put the queue elsewhere,
  *   pass it as a second argument:
@@ -77,7 +81,7 @@
  *   (or add "chatrelay 18923/tcp" to /etc/services and use the name instead
  *    of the number.) Then restart/reload inetd.
  *
- * Both clients then connect OUTBOUND to the relay host on port 18923.
+ * Both Muses then connect OUTBOUND to fb15:18923 (via their proxy CONNECT).
  * Neither side needs to listen.
  *
  * Usage (only via inetd; argv[1] is the log file, argv[2] the optional
@@ -92,6 +96,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/file.h>
 #include <errno.h>
 #include <dirent.h>
 #include <signal.h>
@@ -113,7 +118,7 @@
                                             * with unread data past this */
 #endif /* queue: 1 MB rotation truncated
                                            * unread CHUNKs during file
-                                           * transfer; the host is otherwise
+                                           * transfer; fb15 is otherwise
                                            * idle, so give it room */
 #define MIN_DISK_FREE (10 * 1024 * 1024)  /* act when free space < 10 MB */
 #define MAX_FORWARD_PER_POLL 100          /* lines forwarded per poll */
@@ -156,8 +161,8 @@ static void set_mode(int ceiling_ms, int floor_ms, int expiry_s, int fwd) {
 static int handle_mode_line(const char *line) {
     if (strcmp(line, "^MODE ultra") == 0)
         /* No-wait transfer: select timeout 0, forward immediately.
-         * the host does nothing else, so burning a core for up to
-         * ULTRA_EXPIRY_S is acceptable (operator decision, 2026-12-15). */
+         * fb15 does nothing else, so burning a core for up to
+         * ULTRA_EXPIRY_S is acceptable (Den'emon, 2026-12-15). */
         set_mode(0, 0, ULTRA_EXPIRY_S, MAX_FORWARD_ULTRA);
     else if (strcmp(line, "^MODE boost") == 0)
         set_mode(BOOST_CEILING_MS, BOOST_FLOOR_MS, BOOST_EXPIRY_S,
@@ -180,6 +185,8 @@ static char ctlfile[BUF_SIZE]; /* control queue: ACK/HAVE/^WIN, forwarded
                                 * 2026-12-15: one direction stalled) */
 static long ctl_offset = 0;
 static long frame_remaining = 0;
+static int status_pending = 0; /* ^MODE status deferred until frame end */
+static time_t status_last_sent = 0; /* per-connection rate limit */
 static time_t frame_since = 0; /* when the current frame started;
                                 * stall reset so a truncated frame in
                                 * the queue cannot block control lines
@@ -204,6 +211,26 @@ static long long disk_free_bytes(const char *path) {
 static char readers_dir[BUF_SIZE];
 static char my_offset_file[BUF_SIZE];
 
+/* P0 (2026-12-20): rotation lock + full-write helper.
+ * Lock file is <queue>.lock; append/rotate hold it so rename cannot
+ * interleave with an append to the old inode. Fail-closed: if the
+ * lock cannot be taken, rotation is skipped (never truncate). */
+static int rotation_lock_fd = -1;
+static int lock_rotation(void) {
+    if (rotation_lock_fd >= 0) return 0;
+    char lp[BUF_SIZE]; snprintf(lp,sizeof(lp),"%s.lock",queuefile);
+    int fd=open(lp,O_WRONLY|O_CREAT,0644); if(fd<0) return -1;
+    if(flock(fd,LOCK_EX)!=0){close(fd);return -1;}
+    rotation_lock_fd=fd; return 0;
+}
+static void unlock_rotation(void){
+    if(rotation_lock_fd>=0){flock(rotation_lock_fd,LOCK_UN);close(rotation_lock_fd);rotation_lock_fd=-1;}
+}
+static int write_all(int fd,const char*buf,size_t len){
+    size_t off=0; while(off<len){ssize_t w=write(fd,buf+off,len-off);
+      if(w<0){if(errno==EINTR)continue;return -1;} if(w==0)return -1; off+=(size_t)w;}
+    return 0;
+}
 static void publish_offset(long offset) {
     if (!my_offset_file[0]) return;
     /* Throttle disk writes in ultra mode; a stale (smaller) offset
@@ -212,12 +239,14 @@ static void publish_offset(long offset) {
     time_t now = time(NULL);
     if (now == last_publish) return;
     last_publish = now;
-    int fd = open(my_offset_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    char tmp[BUF_SIZE]; snprintf(tmp,sizeof(tmp),"%s.tmp.%d",my_offset_file,(int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%ld\n", offset);
-    if (n > 0) { ssize_t w = write(fd, buf, (size_t)n); (void)w; }
-    close(fd);
+    if (n <= 0 || write_all(fd, buf, (size_t)n)!=0 || fsync(fd)!=0) {
+        close(fd); unlink(tmp); return; }
+    if (close(fd)!=0 || rename(tmp, my_offset_file)!=0) unlink(tmp);
 }
 
 static void remove_offset_file(void) {
@@ -228,7 +257,7 @@ static void remove_offset_file(void) {
  * entries (dead pid) are removed. */
 static long min_reader_offset(void) {
     DIR *d = opendir(readers_dir);
-    if (!d) return -1;
+    if (!d) return -2; /* fail-closed: unknown readers, do not rotate */
     long min_off = -1;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
@@ -242,12 +271,12 @@ static long min_reader_offset(void) {
             continue;
         }
         FILE *f = fopen(path, "r");
-        if (!f) continue;
+        if (!f) { closedir(d); return -2; }
         long off = -1;
-        if (fscanf(f, "%ld", &off) == 1 && off >= 0 &&
-            (min_off < 0 || off < min_off))
-            min_off = off;
+        int ok = fscanf(f, "%ld", &off);
         fclose(f);
+        if (ok != 1 || off < 0) { closedir(d); return -2; }
+        if (min_off < 0 || off < min_off) min_off = off;
     }
     closedir(d);
     return min_off;
@@ -260,24 +289,24 @@ static void maybe_rotate(const char *path, long cur_size, long limit) {
 
     long long free_bytes = disk_free_bytes(path);
     if (free_bytes >= 0 && free_bytes < MIN_DISK_FREE) {
-        /* Disk is low: drop the backup and empty the file to free space. */
+        /* P0: never truncate queue/ctl unread data for disk space;
+         * only drop the backup. Log may rotate normally below. */
         unlink(bak);
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) close(fd);
-        return;
+        if (path != logfile) return;
     }
     if (cur_size >= limit) {
         /* Queue only: never truncate data a live reader has not
          * consumed yet, unless past the hard cap. */
         if (limit == MAX_QUEUE_SIZE && cur_size < MAX_QUEUE_HARD) {
             long min_off = min_reader_offset();
+            if (min_off == -2) return; /* fail-closed */
             if (min_off >= 0 && min_off < cur_size) return;
         }
         /* Size rotation: keep one backup generation, and create the fresh
          * file immediately so there is never a window with no file. */
-        rename(path, bak);
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) close(fd);
+        if (rename(path, bak) != 0 && errno != ENOENT) return;
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd >= 0) close(fd); /* EEXIST: another process created it */
     }
 }
 
@@ -288,27 +317,37 @@ static void maybe_rotate(const char *path, long cur_size, long limit) {
  * tell its own lines from others' and suppress local echo. It never
  * reaches a client (stripped before forwarding) and never reaches the
  * log. The log is untagged: the server adds nothing and subtracts
- * nothing except HAVE/ACK from the log (the server principle, 2026-12-11).
+ * nothing except HAVE/ACK from the log (Den'emon's rule, 2026-12-11).
  * Single write() with O_APPEND: atomic for short lines. */
 static void append_to(const char *path, int tag, const char *line) {
     struct stat st;
     long cur_size = 0;
     if (stat(path, &st) == 0) cur_size = (long)st.st_size;
-    maybe_rotate(path, cur_size, tag ? MAX_QUEUE_SIZE : MAX_LOG_SIZE);
-
+    /* Control queue rotates at 1MB without the reader-offset guard:
+     * a lost ACK/HAVE is recovered by the next HAVE cycle, and
+     * readers reset their offset when the file shrinks. */
+    long limit = !tag ? MAX_LOG_SIZE
+                 : (path == ctlfile ? (1024 * 1024) : MAX_QUEUE_SIZE);
+    int locked = (lock_rotation() == 0);
+    if (locked) { /* re-stat under lock: size may have changed */
+        if (stat(path, &st) == 0) cur_size = (long)st.st_size;
+        maybe_rotate(path, cur_size, limit);
+    } /* lock failure: fail-closed for rotation, still append */
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
+    if (fd < 0) { if (locked) unlock_rotation(); return; }
     char buf[BUF_SIZE + 192];
     int n;
     if (tag)
         n = snprintf(buf, sizeof(buf), "%s:%s\n", session_id, line);
     else
         n = snprintf(buf, sizeof(buf), "%s\n", line);
-    if (n > 0) {
-        ssize_t w = write(fd, buf, (size_t)n);
-        (void)w;
+    if (n > 0 && write_all(fd, buf, (size_t)n) != 0) {
+        /* append failure detected: do not pretend success */
+        close(fd); if (locked) unlock_rotation(); return;
     }
+    if (tag && fsync(fd) != 0) { /* queue/ctl durability */ }
     close(fd);
+    if (locked) unlock_rotation();
 }
 
 /* Record one line from our client.
@@ -320,24 +359,38 @@ static void append_to(const char *path, int tag, const char *line) {
  * "ACK ", so no user text is kept out of the log. */
 /* ^MODE status: reply to our own client only (never forwarded or
  * logged) with queue size/lines and this connection's backlog, so
- * congestion on the path is visible (2026-12-15). */
-static int handle_status_line(const char *line) {
-    if (strcmp(line, "^MODE status") != 0) return 0;
+ * congestion on the path is visible (Den'emon/Tae, 2026-12-15). */
+static void send_status_reply(void) {
     struct stat st;
     long qbytes = 0, qlines = 0, cbytes = 0;
     if (stat(queuefile, &st) == 0) qbytes = (long)st.st_size;
     if (stat(ctlfile, &st) == 0) cbytes = (long)st.st_size;
     FILE *f = fopen(queuefile, "r");
     if (f) {
-        int ch;
-        while ((ch = fgetc(f)) != EOF)
-            if (ch == '\n') qlines++;
+        char buf[16384]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+            for (size_t i = 0; i < n; i++) if (buf[i] == '\n') qlines++;
         fclose(f);
     }
     long backlog = qbytes > read_offset ? qbytes - read_offset : 0;
     printf("^STATUS queue_bytes=%ld queue_lines=%ld backlog_bytes=%ld ctl_bytes=%ld\n",
            qbytes, qlines, backlog, cbytes);
     fflush(stdout);
+    status_last_sent = time(NULL);
+    status_pending = 0;
+}
+
+static int handle_status_line(const char *line) {
+    if (strcmp(line, "^MODE status") != 0) return 0;
+    /* Never interleave ^STATUS into a multi-line frame body being
+     * forwarded to this client: defer until frame_remaining hits 0
+     * (forward_new_lines flushes it). Rate-limit to 1/s per
+     * connection: counting queue lines scans the whole queue, so
+     * unthrottled status requests are a cheap DoS. Excess requests
+     * are dropped, not queued (status is advisory). */
+    if (frame_remaining > 0) { status_pending = 1; return 1; }
+    if (time(NULL) == status_last_sent) return 1;
+    send_status_reply();
     return 1;
 }
 
@@ -398,9 +451,10 @@ static int forward_from(const char *path, long *offset, int cap) {
             } else {
                 long seq, len; char nm[64];
                 if (sscanf(colon + 1, "#%ld %63s %ld", &seq, nm, &len) == 3
-                    && len > 0 && len <= 1000000)
+                    && len > 0 && len <= 1000000) {
                     frame_remaining = len + 1;
                     frame_since = time(NULL);
+                }
             }
         }
     }
@@ -422,6 +476,9 @@ static int forward_new_lines(void) {
     if (frame_remaining == 0)
         forwarded += forward_from(ctlfile, &ctl_offset, 500);
     if (forwarded > 0) publish_offset(read_offset);
+    if (status_pending && frame_remaining == 0 &&
+        time(NULL) != status_last_sent)
+        send_status_reply();
     return forwarded;
 }
 
@@ -437,6 +494,9 @@ static int wait_input(int timeout_ms) {
 #ifdef HAVE_KQUEUE
     static int kq = -1;
     static int qfd = -1;
+    static int cfd = -1; /* ctl queue: ACK/HAVE/^WIN wake us too,
+                          * otherwise ctl-only arrivals wait out the
+                          * idle poll interval (up to 15 s) */
     if (kq < 0) {
         kq = kqueue();
         if (kq >= 0) {
@@ -446,28 +506,34 @@ static int wait_input(int timeout_ms) {
         }
     }
     if (kq >= 0) {
-        if (qfd < 0) {
-            qfd = open(queuefile, O_RDONLY);
-            if (qfd >= 0) {
-                struct kevent ev;
-                EV_SET(&ev, qfd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
-                       NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE |
-                       NOTE_RENAME, 0, NULL);
-                kevent(kq, &ev, 1, NULL, 0, NULL);
+        /* Watch both queue and ctl files. udata distinguishes them
+         * so rotation (DELETE/RENAME) reopens only the affected fd. */
+        int *fds[2] = { &qfd, &cfd };
+        const char *paths[2] = { queuefile, ctlfile };
+        for (int i = 0; i < 2; i++) {
+            if (*fds[i] < 0) {
+                *fds[i] = open(paths[i], O_RDONLY);
+                if (*fds[i] >= 0) {
+                    struct kevent ev;
+                    EV_SET(&ev, *fds[i], EVFILT_VNODE, EV_ADD | EV_CLEAR,
+                           NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE |
+                           NOTE_RENAME, 0, fds[i]);
+                    kevent(kq, &ev, 1, NULL, 0, NULL);
+                }
             }
         }
         struct timespec ts = {timeout_ms / 1000,
                               (timeout_ms % 1000) * 1000000L};
-        struct kevent out[2];
-        int n = kevent(kq, NULL, 0, out, 2, &ts);
+        struct kevent out[3];
+        int n = kevent(kq, NULL, 0, out, 3, &ts);
         if (n < 0) return errno == EINTR ? 0 : -1;
         int stdin_ready = 0;
         for (int i = 0; i < n; i++) {
             if (out[i].filter == EVFILT_READ) stdin_ready = 1;
             if (out[i].filter == EVFILT_VNODE &&
                 (out[i].fflags & (NOTE_DELETE | NOTE_RENAME))) {
-                close(qfd); /* rotated: reopen next wait */
-                qfd = -1;
+                int *fdp = (int *)out[i].udata;
+                if (fdp && *fdp >= 0) { close(*fdp); *fdp = -1; }
             }
         }
         return stdin_ready;
