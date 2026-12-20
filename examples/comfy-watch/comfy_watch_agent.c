@@ -9,8 +9,8 @@
  *
  * Usage: comfy_watch_agent [relay_host] [relay_port] [poll_s] [node...]
  *   defaults: 127.0.0.1 18923 30
- *             192.0.2.20:8188 192.0.2.21:8188
- *             192.0.2.8:8188   192.0.2.55:8188
+ *             192.168.12.20:8188 192.168.12.21:8188
+ *             192.168.3.8:8188   192.168.12.55:8188
  * No dependencies beyond libc.  HTTP is a plain GET; the /queue JSON
  * is scanned for "queue_running" / "queue_pending" array emptiness
  * by counting prompt ids, which is enough for busy/idle.
@@ -30,7 +30,14 @@
 #include <sys/file.h>
 
 #define MAX_NODES 16
-#define BUF 65536
+/* /queue and /history bodies embed the full workflow JSON of every
+ * queued job, so a deep queue overflows a small buffer; http_get
+ * then fails closed (truncated => -1, node treated unreachable)
+ * and completions go unannounced until the queue drains below the
+ * limit. 16 MiB holds ~1000 queued workflows. The two static
+ * buffers are BSS: pages are only touched up to the response size
+ * actually received. (2026-12-20, was 65536) */
+#define BUF (16 * 1024 * 1024)
 
 static const char *relay_host = "127.0.0.1";
 static int relay_port = 18923;
@@ -39,8 +46,15 @@ static int relay_fd = -1;
  * "#<seq> comfy-watch: ..." frame shape, the last RING lines are
  * kept, and a peer's "HAVE comfy-watch <n>" (or a bare HELLO)
  * triggers resend of seq > n.  Without this a message sent while a
- * client was disconnected would be lost. */
-#define RING 200
+ * client was disconnected would be lost.
+ * 1024 (2026-12-20, was 200): a batch burst can complete more
+ * than 200 jobs while a peer is away; evicted bodies can then
+ * only be dummy-filled, so the peer's floor advances but the
+ * completion notices themselves are gone. Persisted ring lines
+ * carry their seq, and load_state derives the slot from it, so
+ * an old ring file loads unchanged under the new size. The cost
+ * is a ring file of up to ~1.1 MB rewritten per announcement. */
+#define RING 1024
 static long next_seq = 1;
 static char ring[RING][1024];
 static long ring_seq[RING];
@@ -416,8 +430,14 @@ static void history_filenames(const char *host, int port, const char *id,
  * only the running id loses jobs when two finish inside one poll
  * interval. Remember every id seen in /queue (running + pending)
  * in a ring; an id that disappears from /queue is announced via
- * /history, so no completion is overwritten. */
-#define SEEN_RING 64
+ * /history, so no completion is overwritten.
+ * 1024 (2026-12-20, was 64): the ring must hold every id in the
+ * deepest queue, or ids evicted while still queued are never
+ * announced when they finish. At 64 this capped each Muse at
+ * 32 queued jobs; enlarging the ring removes that correctness
+ * cap (the 32-job allocation remains a fairness rule, not a
+ * safety limit). seen_ids is MAX_NODES * 1024 * 128 = 2 MiB. */
+#define SEEN_RING 1024
 static char seen_ids[MAX_NODES][SEEN_RING][128];
 static int seen_head[MAX_NODES];
 static char queue_ids[SEEN_RING][128];
@@ -597,10 +617,10 @@ int main(int argc, char **argv) {
     for (int i = 4; i < argc && nnodes < MAX_NODES; i++)
         node_names[nnodes++] = argv[i];
     if (nnodes == 0) {
-        node_names[nnodes++] = "192.0.2.20:8188";
-        node_names[nnodes++] = "192.0.2.21:8188";
-        node_names[nnodes++] = "192.0.2.8:8188";
-        node_names[nnodes++] = "192.0.2.55:8188";
+        node_names[nnodes++] = "192.168.12.20:8188";
+        node_names[nnodes++] = "192.168.12.21:8188";
+        node_names[nnodes++] = "192.168.3.8:8188";
+        node_names[nnodes++] = "192.168.12.55:8188";
     }
     for (int i = 0; i < nnodes; i++) {
         node_state[i] = -1; node_busy_since[i] = 0; node_prompt[i][0] = '\0';
