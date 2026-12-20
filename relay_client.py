@@ -93,6 +93,7 @@ import random
 import signal
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -101,7 +102,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
-DEFAULT_PROXY = "proxy.example:3130"
+DEFAULT_PROXY = "hatch-egress-proxy:3130"
 SEQ_RE = re.compile(r"^#(\d+) ([^:]+): (.*)$")
 FRAME_RE = re.compile(r"^#(\d+) ([A-Za-z0-9_-]+) (\d+)$")
 CTL_LINE_RE = re.compile(r"^(ACK |HAVE |\^WIN |\^STATUS )")
@@ -190,6 +191,9 @@ class Client:
         self.last_send = 0.0
         self.last_recv = 0.0
         self.dup_ack_state = {}   # sender -> (last_seq_acked, monotonic time)
+        self._comfy_hook_lock = threading.Lock()
+        self._comfy_hook_proc = None
+        self._comfy_hook_pending = False
         self._last_mode_send = {"mid": 0.0, "boost": 0.0}  # v6.8 ^MODE throttle
         self.last_status = None     # last ^STATUS fields (dict) or None
         self.last_status_t = 0.0    # monotonic time of last ^STATUS
@@ -580,11 +584,48 @@ class Client:
         if sender == "comfy-watch":
             if self.own_prompt(body):
                 self.send_raw(f"ACK comfy-watch {seq}")
+                if body.startswith("Completed:"):
+                    self.invoke_comfy_hook()
         else:
             self.send_raw(f"ACK {self.name} {seq}")
         self.dup_ack_state[sender] = (seq, time.monotonic())
         self.send_mode("ultra" if body.startswith(("FILE ", "CHUNK "))
                        else "mid")
+
+    def invoke_comfy_hook(self):
+        """Run comfy_hook.py --once async on own comfy-watch completion.
+        Coalesces bursts: while one hook runs, further completions set a
+        pending flag and trigger exactly one rerun after it exits."""
+        with self._comfy_hook_lock:
+            if self._comfy_hook_proc is not None and \
+                    self._comfy_hook_proc.poll() is None:
+                self._comfy_hook_pending = True
+                return
+            self._start_comfy_hook_locked()
+
+    def _start_comfy_hook_locked(self):
+        hook = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "comfy_hook.py")
+        base = os.path.dirname(os.path.abspath(self.logfile))
+        try:
+            with open(os.path.join(base, "comfy_fetch_stdout.log"), "a") as out, \
+                    open(os.path.join(base, "comfy_fetch_stderr.log"), "a") as err:
+                self._comfy_hook_proc = subprocess.Popen(
+                    [sys.executable, hook, "--once"], stdout=out, stderr=err,
+                    stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            self.status(f"comfy_hook launch failed: {e}")
+            self._comfy_hook_proc = None
+            return
+        threading.Thread(target=self._comfy_hook_waiter,
+                         args=(self._comfy_hook_proc,), daemon=True).start()
+
+    def _comfy_hook_waiter(self, proc):
+        proc.wait()
+        with self._comfy_hook_lock:
+            if self._comfy_hook_pending:
+                self._comfy_hook_pending = False
+                self._start_comfy_hook_locked()
 
     def own_prompt(self, body):
         """True if a comfy-watch announcement names a prompt id this
@@ -609,7 +650,6 @@ class Client:
             self.file_activity = {}
             self.file_gap = {}
             self.file_sack_sent = {}
-            self.file_crc = {}  # name -> {idx: crc32 of stored part}
             threading.Thread(target=self.sack_loop, daemon=True).start()
             if os.path.isdir(self.parts_dir):
                 for name in os.listdir(self.parts_dir):
@@ -618,9 +658,6 @@ class Client:
                         try:
                             m = json.load(open(mp))
                             self.file_meta[name] = (m["total"], m["sha"], m["n"])
-                            self.file_crc[name] = {
-                                int(k): int(v)
-                                for k, v in (m.get("crc") or {}).items()}
                         except (OSError, ValueError, KeyError):
                             pass
             # Resume incomplete transfers: activity timestamp in the
@@ -633,43 +670,6 @@ class Client:
             for name in list(self.file_meta):
                 if not self.missing_chunks(name):
                     self._try_assemble(name, "resume")
-
-    def _save_meta(self, name):
-        meta = self.file_meta.get(name)
-        if meta is None:
-            return
-        d = os.path.join(self.parts_dir, name)
-        os.makedirs(d, exist_ok=True)
-        tmp = os.path.join(d, "meta.json.tmp")
-        with open(tmp, "w") as f:
-            json.dump({"total": meta[0], "sha": meta[1], "n": meta[2],
-                       "crc": {str(k): v for k, v in
-                               self.file_crc.get(name, {}).items()}}, f)
-        os.rename(tmp, os.path.join(d, "meta.json"))
-
-    def _suspect_parts(self, name):
-        """Parts that are present but provably wrong: wrong size for
-        their index, or crc32 differs from the crc recorded when the
-        chunk was stored.  Empty means corruption (if any) cannot be
-        localized -- e.g. in-transit corruption of a chunk that
-        carried no CRC, stored before this check existed."""
-        total, _sha, n = self.file_meta[name]
-        d = os.path.join(self.parts_dir, name)
-        suspects = []
-        for i in range(n):
-            part = os.path.join(d, f"{i}.bin")
-            if not os.path.exists(part):
-                continue
-            want = CHUNK_RAW if i < n - 1 else total - CHUNK_RAW * (n - 1)
-            data = open(part, "rb").read()
-            if len(data) != want:
-                suspects.append(i)
-                continue
-            recorded = self.file_crc.get(name, {}).get(i)
-            if recorded is not None and \
-                    (zlib.crc32(data) & 0xffffffff) != recorded:
-                suspects.append(i)
-        return suspects
 
     def _try_assemble(self, name, sender):
         if name in getattr(self, "_assemble_failed", set()):
@@ -695,39 +695,14 @@ class Client:
             self.file_meta.pop(name, None)
             return True
         # Keep parts/meta on mismatch: they are the SACK recovery
-        # material.  Present-but-corrupt parts are not "missing", so
-        # missing_chunks()/SACK alone could never recover them.
-        # Localize what we can (size / recorded crc32), drop those
-        # parts so they become missing and SACK requests them again.
-        suspects = self._suspect_parts(name)
-        if suspects:
-            for i in suspects:
-                self._drop_part(name, i)
-                self.file_crc.get(name, {}).pop(i, None)
-            self._save_meta(name)
-            # Backdate activity so sack_loop SACKs promptly.
-            self.file_activity[name] = time.monotonic() - 1000
-            self.log_peer(
-                f"{sender}: [file {name}: {len(suspects)} corrupt "
-                f"part(s) dropped, awaiting SACK resend]")
-            return False
-        # Cannot localize: every part has the right size and crc.
-        # Request a full resend via SACK (ranges are compact:
-        # "0-<n-1>"); resent chunks overwrite parts and the first
-        # replacement of the corrupt one makes the hash pass.
-        # Mark failed so we do not reassemble/SACK in a loop;
-        # sack_loop re-SACKs after its timeout if nothing arrives,
-        # and a fresh FILE/CHUNK clears the mark.
+        # material. Mark failed so we do not reassemble in a loop;
+        # a fresh FILE/CHUNK for this name clears the mark.
         failed = getattr(self, "_assemble_failed", None)
         if failed is None:
             failed = self._assemble_failed = set()
         if name not in failed:
             failed.add(name)
-            self.file_sack_sent[name] = time.monotonic()
-            self.queue_outbox("sack", f"SACK {name} 0-{n - 1}")
-            self.log_peer(
-                f"{sender}: [file FAILED: {name} hash mismatch, "
-                f"corruption not localizable; full SACK resend requested]")
+            self.log_peer(f"{sender}: [file FAILED: {name} size/hash mismatch; parts kept]")
         return False
 
     def handle_file_body(self, sender, body):
@@ -754,10 +729,10 @@ class Client:
                         for fn in os.listdir(stale):
                             if fn.endswith(".bin"):
                                 os.remove(os.path.join(stale, fn))
-                    self.file_crc[name] = {}
                 self.file_meta[name] = (total, sha, nchunks)
-                self.file_crc.setdefault(name, {})
-                self._save_meta(name)
+                os.makedirs(os.path.join(self.parts_dir, name), exist_ok=True)
+                with open(os.path.join(self.parts_dir, name, "meta.json"), "w") as f:
+                    json.dump({"total": total, "sha": sha, "n": nchunks}, f)
                 self.file_activity[name] = time.monotonic()
                 self.log_peer(f"{sender}: [file incoming: {name} {total} bytes, {nchunks} chunks]")
                 return
@@ -807,9 +782,6 @@ class Client:
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, f"{idx}.bin"), "wb") as f:
                 f.write(data)
-            self.file_crc.setdefault(name, {})[idx] = \
-                zlib.crc32(data) & 0xffffffff
-            self._save_meta(name)
             now = time.monotonic()
             prev = self.file_activity.get(name)
             if prev is not None and now > prev:
@@ -881,14 +853,6 @@ class Client:
                     if now - self.file_sack_sent.get(name, 0) < timeout:
                         continue
                     missing = self.missing_chunks(name)
-                    if not missing and name in getattr(
-                            self, "_assemble_failed", set()):
-                        # Full-resend SACK got no answer: ask again.
-                        n = self.file_meta[name][2]
-                        self.file_sack_sent[name] = now
-                        self.queue_outbox("sack", f"SACK {name} 0-{n - 1}")
-                        self.status(f"SACK {name}: full resend re-requested")
-                        continue
                     if missing:
                         self.file_sack_sent[name] = now
                         self.queue_outbox(
